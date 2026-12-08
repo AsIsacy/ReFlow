@@ -1,55 +1,61 @@
 <p align="center">
    <br/>
-   <img width="150px" src="./public/icon.png" />
-   <h3 align="center">Word hunter</h3>
-   <p align="center">Discover new english <mark>words</mark> you don't know on any web page</p>
+   <img width="128px" src="./public/icon.png" alt="ReFlow - VocabularyLearning icon" />
+   <h3 align="center">ReFlow - VocabularyLearning</h3>
+   <p align="center">Highlight and learn unfamiliar English words on any web page.</p>
 </p>
-
-## Installation
-
-[Chrome Web Store](https://chrome.google.com/webstore/detail/word-hunter/nigkedajkofkhoedhgiipmigiebldaem)
 
 ## How it works
 
-At first, all the words on the web page are "unknown" by default. You can hover over the words and mark them as "known", and the words will no longer be highlighted.
+ReFlow - VocabularyLearning highlights unfamiliar English words on web pages and YouTube subtitles. Hover over a highlighted word to open the dictionary card, save its sentence context, or mark the word as known so it is no longer highlighted.
 
-After you mark as many words as possible for "known", the words highlighted are those you really don't know, you can find them at a glance.
+<img style="max-width: 100%;" src="./screenshots/store-highlight.png" alt="In-page vocabulary highlighting and lookup" />
 
-<img style="max-width: 100%;" src="./screenshots/screenshot-1.png" />
+## Filter by vocabulary level
 
-It also works for youtube video subtitles.
+Choose which vocabulary levels to highlight on the extension options page (for example, skip words below CET-6).
 
-<img style="max-width: 100%;" src="./screenshots/screenshot-youtube.png" />
+<img style="max-width: 100%;" src="./screenshots/store-options.png" alt="Vocabulary level filters and extension settings" />
 
-## How to Skip basic words
+## Manage words and saved contexts
 
-You can change which levels of words to be highlighted in settings.
+Review saved words and sentence contexts in the extension options page or Side Panel.
 
-let's say you want to skip the level below CET-6.
+<img style="max-width: 100%;" src="./screenshots/store-words.png" alt="Saved words and contexts manager" />
 
-<img style="max-width: 300" src="./screenshots/screenshot-level.png" />
+## Mark words faster with Zen mode
 
-## How to mark faster
-
-1. Click the icon of extension on the toolbar, then click "toggle zen mode" button in the pop-up panel.
-2. Exclude the words you really don't know by <kbd>⌘</kbd>(or <kbd>win</kbd>) + <kbd>Click</kbd> on the words.
-3. Click "set all words as known" button
-
-This will make all "unknown" words as "known", except the words you excluded in step 2.
+1. Click the extension icon on the toolbar, then click **Toggle Zen mode**.
+2. Hold `Cmd` (or `Win`) and click words you want to keep highlighted.
+3. Click **Set all words as known** to mark all remaining words on the page as known.
 
 ## Keyboard shortcuts
 
-- <kbd>Tab</kbd> switch dict tab
-- <kbd>→</kbd> switch dict tab right
-- <kbd>←</kbd> switch dict tab left
-- <kbd>↓</kbd> scroll down dict section
-- <kbd>↑</kbd> scroll up dict section
-- <kbd>ESC</kbd> close dict panel / close zen mode
-- <kbd>a</kbd> mark as known when card window is shown
-- <kbd>s</kbd> save context when card window is shown
-- <kbd>z</kbd> hold `z` key and press mouse middle button to mark as known without showing card window
-- <kbd>Option</kbd> (or <kbd>Alt</kbd>) + <kbd>Double Click</kbd> mark word as unknown and show card window immediately
+- `Tab` switches dictionary tabs.
+- `Right Arrow` switches to the next dictionary tab.
+- `Left Arrow` switches to the previous dictionary tab.
+- `Down Arrow` scrolls down inside the dictionary panel.
+- `Up Arrow` scrolls up inside the dictionary panel.
+- `Esc` closes the dictionary panel or exits Zen mode.
+- `a` marks the current word as known while the card is open.
+- `s` saves the current sentence context while the card is open.
+- Hold `z` and click the middle mouse button to mark a word as known without opening the card.
+- `Option` (or `Alt`) + double-click marks a word as unknown and opens the card immediately.
 
-## Similar projects
+## Build and package
 
-- [word-discoverer](https://github.com/mechatroner/word-discoverer)
+```bash
+pnpm install
+pnpm zip
+```
+
+`pnpm zip` builds the extension into `build/` and packages a Chrome Web Store archive at `release.zip`.
+
+## Documentation
+
+- [Privacy policy](./PRIVACY.md)
+- [Chrome Web Store submission guide](./docs/chrome-web-store.md)
+
+## Credits
+
+Forked from [word-hunter](https://github.com/sapjax/word-hunter).
