@@ -12,6 +12,8 @@
 .vscode
 dist.zip
 build.zip
+release.zip
+release.zip.tmp
 build.pem
 
 # misc

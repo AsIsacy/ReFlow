@@ -1,8 +1,8 @@
 {
-  "name": "word-hunter",
-  "version": "1.1.0",
-  "author": "sapjax",
-  "description": "",
+  "name": "reflow",
+  "version": "1.2.1",
+  "author": "AsIsacy",
+  "description": "Highlight and learn unfamiliar English words on any web page",
   "type": "module",
   "license": "MIT",
   "keywords": [
@@ -17,6 +17,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "zip": "vite build && rm -f release.zip.tmp && (cd build && zip -r ../release.zip.tmp . -x '.vite' '.vite/*') && mv -f release.zip.tmp release.zip",
     "preview": "vite preview",
     "test": "playwright test",
     "fmt": "prettier --write '**/*.{tsx,ts,json,css,md}'"
