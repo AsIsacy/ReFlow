@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { chromium, test as base, BrowserContext } from '@playwright/test'
+import { chromium, test as base, type BrowserContext } from '@playwright/test'
 
 export const test = base.extend<{
   context: BrowserContext
@@ -8,12 +8,26 @@ export const test = base.extend<{
   context: async ({}, use) => {
     const dirname = import.meta.dirname
     const pathToExtension = path.join(dirname, '../build')
-    const userDataDir = path.join(dirname, '../test-user-data')
-    const browserContext = await chromium.launchPersistentContext(userDataDir, {
+    const browserContext = await chromium.launchPersistentContext('', {
       headless: false,
       args: [`--disable-extensions-except=${pathToExtension}`, '--headless=chromium'],
       ignoreDefaultArgs: ['--disable-component-extensions-with-background-pages']
     })
+
+    let [background] = browserContext.serviceWorkers()
+    if (!background) background = await browserContext.waitForEvent('serviceworker')
+    await expect
+      .poll(
+        async () => {
+          return background.evaluate(async () => {
+            if (!globalThis.chrome?.storage?.local) return false
+            const bytes = await chrome.storage.local.getBytesInUse('dict')
+            return bytes > 0
+          })
+        },
+        { intervals: [250, 500, 1000], timeout: 15000 }
+      )
+      .toBe(true)
 
     await use(browserContext)
     await browserContext.close()
