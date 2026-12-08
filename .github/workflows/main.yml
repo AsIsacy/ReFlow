@@ -3,42 +3,69 @@ name: Create Release on Tag
 on:
   push:
     tags:
-      - 'v.*' # Match any tag with the format x.y.z
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and attach zip asset (e.g. v1.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
 
 jobs:
   create_release:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Resolve release tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          echo "name=$TAG" >> "$GITHUB_OUTPUT"
+
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.name }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v2
+        uses: actions/setup-node@v4
         with:
-          node-version: '18' # Choose the Node.js version you need
+          node-version: '22'
+          cache: 'pnpm'
 
       - name: Install dependencies
-        run: npm install
+        run: pnpm install --frozen-lockfile
 
-      - name: Build
-        run: npm run build
+      - name: Typecheck and build
+        run: |
+          pnpm exec tsc --noEmit
+          pnpm build
 
-      - name: Create Release
-        id: create_release
-        uses: actions/create-release@v1
+      - name: Package extension zip
+        id: pkg
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          files: build/* # Include files from the build folder
-          release-name: Release ${{ github.ref }} # Set the release name based on the tag
+          TAG: ${{ steps.tag.outputs.name }}
+        run: |
+          ASSET="reflow-${TAG}.zip"
+          (cd build && zip -r "../${ASSET}" . -x ".vite/*")
+          echo "asset=${ASSET}" >> "$GITHUB_OUTPUT"
 
-      - name: Upload Release Asset
-        uses: actions/upload-release-asset@v1
+      - name: Publish or update GitHub Release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ steps.create_release.outputs.upload_url }}
-          asset_path: ./build/release.zip # Path to your release asset
-          asset_name: release.zip
-          asset_content_type: application/zip
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.name }}
+          ASSET: ${{ steps.pkg.outputs.asset }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" --clobber
+          else
+            gh release create "$TAG" "$ASSET" --title "$TAG" --generate-notes
+          fi
