@@ -37,6 +37,11 @@ function isOriginFormSame(word1: string, word2: string) {
   return word1 === word2 || getOriginForm(word1) === getOriginForm(word2)
 }
 
+export type WordRangeTarget = {
+  word: string
+  range: Range
+}
+
 export function markAsKnown(word: string) {
   if (!wordRegex.test(word)) return
 
@@ -45,7 +50,20 @@ export function markAsKnown(word: string) {
   sendMessage(Messages.set_known, { word: originFormWord }, 'background')
 }
 
+export function markAsUnknown(word: string): boolean {
+  const normalized = word.trim().toLowerCase()
+  if (!wordRegex.test(normalized) || !(normalized in fullDict)) return false
+
+  const originFormWord = getOriginForm(normalized)
+  if (originFormWord in wordsKnown) {
+    _makeAsUnknown(originFormWord)
+    sendMessage(Messages.set_unknown, { word: originFormWord }, 'background')
+  }
+  return true
+}
+
 function _makeAsKnown(word: string) {
+  transAppearCache.delete(word)
   ;[unknownHL, contextHL].forEach(hl => {
     hl.forEach(range => {
       const rangeWord = getRangeWord(range)
@@ -65,7 +83,8 @@ function _makeAsKnown(word: string) {
 
 function _makeAsUnknown(word: string) {
   delete wordsKnown[word]
-  highlight(document.body)
+  transAppearCache.delete(word)
+  highlight(document.body, word)
 }
 
 export function addContext(word: string, text: string) {
@@ -204,6 +223,53 @@ export function getRangeAtPoint(e: MouseEvent) {
   return rangeAtPoint ?? null
 }
 
+export function resolveDoubleClickWordRange(e: MouseEvent): WordRangeTarget | null {
+  const target = e.target instanceof HTMLElement ? e.target : null
+  if (!target || invalidTags.includes(target.tagName.toUpperCase()) || target.isContentEditable) {
+    return null
+  }
+
+  const selection = window.getSelection()
+  if (selection && selection.rangeCount > 0) {
+    const rawRange = selection.getRangeAt(0)
+    const rawText = rawRange.toString()
+    const trimmed = rawText.trim()
+    if (wordRegex.test(trimmed)) {
+      const range = rawRange.cloneRange()
+      if (rawRange.startContainer === rawRange.endContainer && rawRange.startContainer instanceof Text) {
+        const leadingSpaces = rawText.length - rawText.trimStart().length
+        const trailingSpaces = rawText.length - rawText.trimEnd().length
+        range.setStart(rawRange.startContainer, rawRange.startOffset + leadingSpaces)
+        range.setEnd(rawRange.endContainer, rawRange.endOffset - trailingSpaces)
+      }
+      if (range.startContainer instanceof Text && !isTextNodeValid(range.startContainer)) {
+        return null
+      }
+      return { word: trimmed.toLowerCase(), range }
+    }
+  }
+
+  const caretRange = document.caretRangeFromPoint?.(e.clientX, e.clientY)
+  if (caretRange && caretRange.startContainer instanceof Text) {
+    const textNode = caretRange.startContainer
+    if (!isTextNodeValid(textNode)) return null
+
+    const text = textNode.nodeValue ?? ''
+    const offset = caretRange.startOffset
+    for (const segment of segmenterEn.segment(text)) {
+      const endOffset = segment.index + segment.segment.length
+      if (segment.isWordLike && segment.index <= offset && offset <= endOffset && wordRegex.test(segment.segment)) {
+        const range = new Range()
+        range.setStart(textNode, segment.index)
+        range.setEnd(textNode, endOffset)
+        return { word: segment.segment.toLowerCase(), range }
+      }
+    }
+  }
+
+  return null
+}
+
 let transObjects: {
   range: Range
   pNode: Element
@@ -263,6 +329,17 @@ const intersectionObserver = new IntersectionObserver(entries => {
   )
 })
 
+function hasExistingHighlight(pNode: Element, node: CharacterData, startOffset: number, endOffset: number): boolean {
+  const ranges = highlightContainerMap.get(pNode)
+  if (!ranges) return false
+  for (const range of ranges) {
+    if (range.startContainer === node && range.startOffset === startOffset && range.endOffset === endOffset) {
+      return true
+    }
+  }
+  return false
+}
+
 const segmenterEn = new Intl.Segmenter('en-US', { granularity: 'word' })
 function highlightTextNode(node: CharacterData, dict: WordInfoMap, wordsKnown: WordMap, word?: string) {
   if (node.parentElement?.tagName === 'W-MARK-T') return
@@ -281,11 +358,14 @@ function highlightTextNode(node: CharacterData, dict: WordInfoMap, wordsKnown: W
       const originFormWord = getOriginForm(w)
       if (!(originFormWord in wordsKnown)) {
         if (word && word !== originFormWord) continue
+        const endOffset = segment.index + w.length
+        if (hasExistingHighlight(pNode, node, segment.index, endOffset)) continue
+
         const range = new Range()
         range.setStart(node, segment.index)
-        let endOffset = segment.index + w.length
         range.setEnd(node, endOffset)
 
+        let pushedTrans = false
         const trans = showTrans && fullDict[originFormWord]?.t
         if (trans) {
           // avoid duplicated
@@ -304,12 +384,16 @@ function highlightTextNode(node: CharacterData, dict: WordInfoMap, wordsKnown: W
               word: originFormWord,
               trans
             })
+            pushedTrans = true
           }
         }
 
         let sameContainerRanges = highlightContainerMap.get(pNode) ?? new Set()
         highlightContainerMap.set(pNode, sameContainerRanges.add(range))
         highlightContainerMapKeys.add(pNode)
+        if (pushedTrans) {
+          intersectionObserver.unobserve(pNode)
+        }
         intersectionObserver.observe(pNode)
 
         const contextLength = getWordContexts(w)?.length ?? 0
