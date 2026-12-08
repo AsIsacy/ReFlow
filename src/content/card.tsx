@@ -9,6 +9,7 @@ import {
   contextHL,
   getRangeWord,
   markAsKnown,
+  markAsUnknown,
   markAsAllKnown,
   addContext,
   deleteContext,
@@ -21,7 +22,8 @@ import {
   zenExcludeWords,
   setZenExcludeWords,
   getWordAllTenses,
-  getRangeAtPoint
+  getRangeAtPoint,
+  resolveDoubleClickWordRange
 } from './highlight'
 import { preload } from '../lib/preload'
 import { sendMessage } from 'webext-bridge/content-script'
@@ -582,8 +584,9 @@ function toggleZenMode() {
 // this function expose to be called in popup page
 window.__toggleZenMode = toggleZenMode
 
-function showPopup() {
-  if (isCardVisible()) return false
+function showPopup(wordChanged = false) {
+  const wasVisible = isCardVisible()
+  if (wasVisible && !wordChanged) return false
   const dictTabs = () => settings()['dictTabs']
   const availableDicts = () => settings().dictOrder.filter(key => dictTabs()[key as AdapterKey]) as AdapterKey[]
   const tabCount = () => availableDicts().length
@@ -597,9 +600,32 @@ function showPopup() {
   } else if (tabIndex() === tabCount()) {
     setTabIndex(0)
   }
+  if (wasVisible) return false
   cardNode.classList.add('card_visible')
   cardNode.inert = false
   runAutoPronounce()
+}
+
+function openWordCard(word: string, range: Range, immediate = false) {
+  const wordChanged = word !== curWord()
+  rangeRect = range.getBoundingClientRect()
+  adjustCardPosition(rangeRect)
+  batch(() => {
+    setCurWord(word)
+    setCurContextText(getWordContext(range))
+    setWordContexts(getWordContexts(word))
+    setDictHistory([word])
+  })
+
+  clearTimerHideRef()
+  timerShowRef && clearTimeout(timerShowRef)
+  if (immediate) {
+    showPopup(wordChanged)
+  } else {
+    timerShowRef = window.setTimeout(() => {
+      showPopup(wordChanged)
+    }, 200)
+  }
 }
 
 function adjustCardPosition(rect: DOMRect, onlyOutsideViewport = false) {
@@ -687,20 +713,7 @@ function onMouseMove(e: MouseEvent, silent = false) {
         return false
       }
 
-      rangeRect = range.getBoundingClientRect()
-      adjustCardPosition(rangeRect)
-      batch(() => {
-        setCurWord(word)
-        setCurContextText(getWordContext(range))
-        setWordContexts(getWordContexts(word))
-        setDictHistory([word])
-      })
-
-      clearTimerHideRef()
-      timerShowRef && clearTimeout(timerShowRef)
-      timerShowRef = window.setTimeout(() => {
-        showPopup()
-      }, 200)
+      openWordCard(word, range, false)
     } else {
       timerShowRef && clearTimeout(timerShowRef)
       isCardVisible() && hidePopupDelay(settings().mouseHideDelay ?? 500)
@@ -713,6 +726,24 @@ function onMouseClick(e: MouseEvent) {
   if (isCardVisible() && !getCardNode().contains(target)) {
     hidePopupDelay(0)
   }
+}
+
+function onDoubleClick(e: MouseEvent) {
+  if (!e.altKey) return
+
+  const target = e.target instanceof HTMLElement ? e.target : null
+  if (!target || target.tagName === 'WH-CARD' || getCardNode()?.contains(target)) {
+    return
+  }
+
+  const resolved = resolveDoubleClickWordRange(e)
+  if (!resolved) return
+
+  if (!markAsUnknown(resolved.word)) return
+
+  e.preventDefault()
+  const displayRange = getRangeAtPoint(e) ?? resolved.range
+  openWordCard(resolved.word, displayRange, true)
 }
 
 function onAuxclick(e: MouseEvent) {
@@ -765,6 +796,7 @@ function bindEvents() {
   document.addEventListener('keyup', onKeyUp)
   // hide popup when click outside card
   document.addEventListener('click', onMouseClick)
+  document.addEventListener('dblclick', onDoubleClick)
   document.addEventListener('auxclick', onAuxclick)
 }
 
@@ -773,5 +805,6 @@ function unbindEvents() {
   document.removeEventListener('keydown', onKeyDown)
   document.removeEventListener('keyup', onKeyUp)
   document.removeEventListener('click', onMouseClick)
+  document.removeEventListener('dblclick', onDoubleClick)
   document.removeEventListener('auxclick', onAuxclick)
 }

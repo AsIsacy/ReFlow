@@ -143,6 +143,20 @@ async function sendMessageToAllTabs<T extends Messages>(action: T, data: Protoco
   }
 }
 
+async function markWordAsUnknown(rawWord: string | undefined): Promise<void> {
+  const word = rawWord?.trim().toLowerCase()
+  dict = dict ?? (await getLocalValue(StorageKey.dict))
+  if (!word || !dict || !(word in dict)) return
+
+  const originFormWord = dict[word]?.o ?? word
+  knowns = knowns ?? (await getAllKnownSync())
+  delete knowns[originFormWord]
+  await syncUpKnowns([originFormWord], knowns, Date.now())
+  updateBadge(knowns)
+  sendMessageToAllTabs(Messages.set_unknown, { word: originFormWord })
+  triggerSyncJob()
+}
+
 onMessage(Messages.set_known, async ({ data }) => {
   knowns = knowns ?? (await getAllKnownSync())
   const { word } = data
@@ -164,6 +178,10 @@ onMessage(Messages.set_all_known, async ({ data }) => {
   updateBadge(knowns)
   sendMessageToAllTabs(Messages.set_all_known, { words })
   triggerSyncJob()
+})
+
+onMessage(Messages.set_unknown, async ({ data }) => {
+  await markWordAsUnknown(data.word)
 })
 
 onMessage(Messages.add_context, async ({ data }) => {
@@ -344,17 +362,7 @@ chrome.runtime.onStartup.addListener(async () => {
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === 'word-hunter') {
-    const word = info.selectionText?.trim()?.toLowerCase()
-    dict = dict ?? (await getLocalValue(StorageKey.dict))
-    if (word && word in dict) {
-      const originFormWord = dict[word]?.o ?? word
-      knowns = knowns ?? (await getAllKnownSync())
-      delete knowns[originFormWord]
-      await syncUpKnowns([originFormWord], knowns, Date.now())
-      updateBadge(knowns)
-      sendMessageToAllTabs(Messages.set_unknown, { word: originFormWord })
-      triggerSyncJob()
-    }
+    await markWordAsUnknown(info.selectionText)
   }
 })
 

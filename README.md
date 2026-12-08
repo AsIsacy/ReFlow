@@ -48,6 +48,7 @@ This will make all "unknown" words as "known", except the words you excluded in 
 - <kbd>a</kbd> mark as known when card window is shown
 - <kbd>s</kbd> save context when card window is shown
 - <kbd>z</kbd> hold `z` key and press mouse middle button to mark as known without showing card window
+- <kbd>Option</kbd> (or <kbd>Alt</kbd>) + <kbd>Double Click</kbd> mark word as unknown and show card window immediately
 
 ## Similar projects
 
