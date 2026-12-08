@@ -1,7 +1,7 @@
 {
   "name": "ReFlow - VocabularyLearning",
   "description": "Highlight and learn unfamiliar English words on any web page",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "manifest_version": 3,
   "icons": {
     "16": "icon.png",
@@ -36,7 +36,7 @@
     }
   ],
   "oauth2": {
-    "client_id": "718785835689-d2lqmos8aa7kfgtq6mplp7v2hb83eahh.apps.googleusercontent.com",
+    "client_id": "697703884666-jdh2a33p91ufjg6ms898obsf18dnkrsk.apps.googleusercontent.com",
     "scopes": ["https://www.googleapis.com/auth/drive.file"]
   },
   "permissions": [
