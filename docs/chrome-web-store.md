@@ -57,3 +57,14 @@ If you decide not to ship Google Drive sync, remove the `oauth2` block and the `
 
 - **Does the extension collect or transmit user data?** Declare that vocabulary lists, saved contexts, and dictionary lookups stay local or are sent only to user-selected dictionary and backup providers, with no developer telemetry or sale of user data.
 - **Remote code:** Select **No, I am not using remote code**. All extension scripts are bundled inside `release.zip`.
+
+## 4. Automated publishing via GitHub Actions (Chrome Web Store API v2)
+
+Pushing a `v*` tag (or dispatching `.github/workflows/main.yml` with `publish_to_cws: true`) builds the extension zip, publishes the GitHub Release, and automatically uploads and submits the package to Chrome Web Store via Chrome Web Store API v2 using keyless GitHub OIDC Workload Identity Federation.
+
+Required GitHub Actions repository variables:
+
+- `CWS_PUBLISHER_ID`: Chrome Web Store Publisher ID (UUID from Developer Dashboard **Account**)
+- `CWS_EXTENSION_ID`: Chrome Web Store Item / Extension ID
+- `CWS_SERVICE_ACCOUNT`: Google Cloud Service Account email linked in Chrome Web Store Developer Dashboard → **Account** → **Service account**
+- `CWS_WIF_PROVIDER`: Full Workload Identity Provider resource name (`projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<POOL>/providers/<PROVIDER>`)

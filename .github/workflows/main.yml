@@ -7,16 +7,23 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and attach zip asset (e.g. v1.2.0)'
+        description: 'Release tag to build and attach zip asset (e.g. v1.2.3)'
         required: true
         type: string
-
-permissions:
-  contents: write
+      publish_to_cws:
+        description: 'Upload and submit this tag to Chrome Web Store'
+        required: false
+        default: true
+        type: boolean
 
 jobs:
   create_release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.name }}
+      asset: ${{ steps.pkg.outputs.asset }}
 
     steps:
       - name: Resolve release tag
@@ -68,4 +75,117 @@ jobs:
             gh release upload "$TAG" "$ASSET" --clobber
           else
             gh release create "$TAG" "$ASSET" --title "$TAG" --generate-notes
+          fi
+
+      - name: Upload package artifact for store publishing
+        uses: actions/upload-artifact@v4
+        with:
+          name: extension-package
+          path: ${{ steps.pkg.outputs.asset }}
+          retention-days: 1
+
+  publish_chrome_web_store:
+    needs: create_release
+    if: >-
+      (github.event_name == 'push' || inputs.publish_to_cws) &&
+      vars.CWS_PUBLISHER_ID != '' &&
+      vars.CWS_EXTENSION_ID != '' &&
+      vars.CWS_SERVICE_ACCOUNT != '' &&
+      vars.CWS_WIF_PROVIDER != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Download packaged extension zip
+        uses: actions/download-artifact@v4
+        with:
+          name: extension-package
+
+      - name: Authenticate to Google Cloud
+        id: gcp_auth
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.CWS_WIF_PROVIDER }}
+          service_account: ${{ vars.CWS_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/chromewebstore
+          create_credentials_file: false
+
+      - name: Upload and submit to Chrome Web Store (API v2)
+        env:
+          ACCESS_TOKEN: ${{ steps.gcp_auth.outputs.access_token }}
+          PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID }}
+          EXTENSION_ID: ${{ vars.CWS_EXTENSION_ID }}
+          ASSET: ${{ needs.create_release.outputs.asset }}
+        run: |
+          set -euo pipefail
+
+          BASE_URL="https://chromewebstore.googleapis.com/v2/publishers/${PUBLISHER_ID}/items/${EXTENSION_ID}"
+          UPLOAD_URL="https://chromewebstore.googleapis.com/upload/v2/publishers/${PUBLISHER_ID}/items/${EXTENSION_ID}:upload"
+
+          echo "Uploading ${ASSET} to Chrome Web Store..."
+          UPLOAD_RAW=$(curl -sS -w "\n%{http_code}" \
+            -X POST \
+            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+            -H "Content-Type: application/zip" \
+            --data-binary "@${ASSET}" \
+            "${UPLOAD_URL}")
+
+          UPLOAD_HTTP_CODE=$(printf '%s\n' "$UPLOAD_RAW" | tail -n1)
+          UPLOAD_BODY=$(printf '%s\n' "$UPLOAD_RAW" | sed '$d')
+          echo "Upload HTTP ${UPLOAD_HTTP_CODE}: ${UPLOAD_BODY}"
+
+          if [ "$UPLOAD_HTTP_CODE" -lt 200 ] || [ "$UPLOAD_HTTP_CODE" -ge 300 ]; then
+            echo "::error::Chrome Web Store upload failed (HTTP ${UPLOAD_HTTP_CODE})"
+            exit 1
+          fi
+
+          UPLOAD_STATE=$(printf '%s' "$UPLOAD_BODY" | jq -r '.uploadState // empty')
+          if [ "$UPLOAD_STATE" = "IN_PROGRESS" ]; then
+            echo "Upload is in progress; polling fetchStatus..."
+            for attempt in $(seq 1 30); do
+              sleep 5
+              STATUS_RAW=$(curl -sS -w "\n%{http_code}" \
+                -X GET \
+                -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+                "${BASE_URL}:fetchStatus")
+              STATUS_HTTP_CODE=$(printf '%s\n' "$STATUS_RAW" | tail -n1)
+              STATUS_BODY=$(printf '%s\n' "$STATUS_RAW" | sed '$d')
+              if [ "$STATUS_HTTP_CODE" -lt 200 ] || [ "$STATUS_HTTP_CODE" -ge 300 ]; then
+                echo "::error::fetchStatus failed (HTTP ${STATUS_HTTP_CODE}): ${STATUS_BODY}"
+                exit 1
+              fi
+              UPLOAD_STATE=$(printf '%s' "$STATUS_BODY" | jq -r '.lastAsyncUploadState // empty')
+              echo "Poll #${attempt}: lastAsyncUploadState=${UPLOAD_STATE}"
+              if [ "$UPLOAD_STATE" = "SUCCEEDED" ]; then
+                break
+              elif [ "$UPLOAD_STATE" != "IN_PROGRESS" ]; then
+                echo "::error::Async upload ended with state=${UPLOAD_STATE}: ${STATUS_BODY}"
+                exit 1
+              fi
+            done
+          fi
+
+          if [ "$UPLOAD_STATE" != "SUCCEEDED" ]; then
+            echo "::error::Upload did not succeed (state=${UPLOAD_STATE})"
+            exit 1
+          fi
+
+          echo "Submitting extension for Chrome Web Store review..."
+          PUBLISH_RAW=$(curl -sS -w "\n%{http_code}" \
+            -X POST \
+            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d '{"publishType":"DEFAULT_PUBLISH","deployInfos":[{"deployPercentage":100}],"skipReview":false,"blockOnWarnings":false}' \
+            "${BASE_URL}:publish")
+
+          PUBLISH_HTTP_CODE=$(printf '%s\n' "$PUBLISH_RAW" | tail -n1)
+          PUBLISH_BODY=$(printf '%s\n' "$PUBLISH_RAW" | sed '$d')
+          echo "Publish HTTP ${PUBLISH_HTTP_CODE}: ${PUBLISH_BODY}"
+
+          if [ "$PUBLISH_HTTP_CODE" -lt 200 ] || [ "$PUBLISH_HTTP_CODE" -ge 300 ]; then
+            echo "::error::Chrome Web Store publish failed (HTTP ${PUBLISH_HTTP_CODE})"
+            exit 1
           fi
