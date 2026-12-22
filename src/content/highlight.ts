@@ -64,6 +64,13 @@ export function markAsUnknown(word: string): boolean {
 
 function _makeAsKnown(word: string) {
   transAppearCache.delete(word)
+  transObjects = transObjects.filter(obj => {
+    if (obj.word === word) {
+      obj.range.detach()
+      return false
+    }
+    return true
+  })
   ;[unknownHL, contextHL].forEach(hl => {
     hl.forEach(range => {
       const rangeWord = getRangeWord(range)
@@ -270,14 +277,66 @@ export function resolveDoubleClickWordRange(e: MouseEvent): WordRangeTarget | nu
   return null
 }
 
-let transObjects: {
+type TransObject = {
   range: Range
   pNode: Element
   trans: string
   word: string
+  rawWord: string
   inserted?: boolean
-}[] = []
+}
+
+let transObjects: TransObject[] = []
 const transAppearCache = new Set<string>()
+
+function hasAdjacentTransNode(textNode: Text, offset: number): boolean {
+  return offset === textNode.data.length && textNode.nextSibling?.nodeName === 'W-MARK-T'
+}
+
+function getValidTransInsertionTarget(range: Range, rawWord: string): { textNode: Text; offset: number } | null {
+  const container = range.startContainer
+  if (!(container instanceof Text) || !container.isConnected) return null
+  if (range.endContainer !== container || !range.collapsed) return null
+
+  const offset = range.startOffset
+  if (offset < rawWord.length || offset > container.data.length) return null
+
+  const start = offset - rawWord.length
+  if (container.data.slice(start, offset).toLowerCase() !== rawWord) return null
+  if (start > 0 && wordRegex.test(container.data[start - 1])) return null
+  if (offset < container.data.length && wordRegex.test(container.data[offset])) return null
+
+  return { textNode: container, offset }
+}
+
+function clearTextNodeHighlights(textNode: Text) {
+  transObjects = transObjects.filter(obj => {
+    if (obj.range.startContainer === textNode || !obj.range.startContainer.isConnected) {
+      obj.range.detach()
+      return false
+    }
+    return true
+  })
+
+  const pNode = textNode.parentElement
+  if (!pNode) return
+
+  const ranges = highlightContainerMap.get(pNode)
+  if (!ranges) return
+
+  for (const range of Array.from(ranges)) {
+    if (range.startContainer === textNode || range.endContainer === textNode || !range.startContainer.isConnected) {
+      unknownHL.delete(range)
+      contextHL.delete(range)
+      ranges.delete(range)
+      range.detach()
+    }
+  }
+  if (ranges.size === 0) {
+    highlightContainerMap.delete(pNode)
+    highlightContainerMapKeys.delete(pNode)
+  }
+}
 
 const intersectionObserver = new IntersectionObserver(entries => {
   entries.forEach(
@@ -286,19 +345,38 @@ const intersectionObserver = new IntersectionObserver(entries => {
 
       if (entry.isIntersecting || entry.intersectionRatio > 0) {
         transObjects.forEach(obj => {
-          const { range, pNode, trans, word } = obj
-          if (!obj.inserted && pNode === el && !transAppearCache.has(word)) {
-            transAppearCache.add(word)
-            const transNode = document.createElement('w-mark-t')
-            transNode.textContent = `(${cnRegex.exec(trans)?.[0] ?? trans})`
-            transNode.dataset.trans = `(${trans})`
-            transNode.dataset.word = word
-            if (range.endContainer.nextSibling?.nodeName !== 'W-MARK-T') {
-              range.insertNode(transNode)
-            }
+          const { range, pNode, trans, word, rawWord } = obj
+          if (obj.inserted) return
+
+          if (!range.startContainer.isConnected) {
             range.detach()
             obj.inserted = true
+            return
           }
+
+          if (pNode !== el) return
+
+          if (transAppearCache.has(word)) {
+            range.detach()
+            obj.inserted = true
+            return
+          }
+
+          const target = getValidTransInsertionTarget(range, rawWord)
+          if (!target || hasAdjacentTransNode(target.textNode, target.offset)) {
+            range.detach()
+            obj.inserted = true
+            return
+          }
+
+          transAppearCache.add(word)
+          const transNode = document.createElement('w-mark-t')
+          transNode.textContent = `(${cnRegex.exec(trans)?.[0] ?? trans})`
+          transNode.dataset.trans = `(${trans})`
+          transNode.dataset.word = word
+          range.insertNode(transNode)
+          range.detach()
+          obj.inserted = true
         })
         transObjects = transObjects.filter(obj => !obj.inserted)
 
@@ -367,21 +445,18 @@ function highlightTextNode(node: CharacterData, dict: WordInfoMap, wordsKnown: W
 
         let pushedTrans = false
         const trans = showTrans && fullDict[originFormWord]?.t
-        if (trans) {
-          // avoid duplicated
-          if (range.endContainer.nextSibling?.nodeName === 'W-MARK-T') {
-            continue
-          }
+        if (trans && !transAppearCache.has(originFormWord)) {
+          const alreadyAnnotated = node instanceof Text && hasAdjacentTransNode(node, endOffset)
+          if (!alreadyAnnotated && !pNode.isContentEditable && !pNode.parentElement?.isContentEditable) {
+            const newRange = new Range()
+            newRange.setStart(node, endOffset)
+            newRange.collapse(false)
 
-          const newRange = new Range()
-          newRange.setStart(node, endOffset)
-          newRange.collapse(false)
-
-          if (!pNode.isContentEditable && !pNode.parentElement?.isContentEditable) {
             transObjects.push({
               range: newRange,
               pNode: pNode,
               word: originFormWord,
+              rawWord: w,
               trans
             })
             pushedTrans = true
@@ -458,10 +533,9 @@ function observeDomChange() {
   const observer = new MutationObserver(mutations => {
     mutations.forEach(mutation => {
       if (mutation.type === 'characterData') {
-        if (mutation.target.nodeType === Node.TEXT_NODE) {
-          if (isTextNodeValid(mutation.target as Text)) {
-            highlightTextNode(mutation.target as Text, dict, wordsKnown)
-          }
+        if (mutation.target instanceof Text && isTextNodeValid(mutation.target)) {
+          clearTextNodeHighlights(mutation.target)
+          highlightTextNode(mutation.target, dict, wordsKnown)
         }
       }
       if (mutation.type === 'childList') {
@@ -556,9 +630,10 @@ window.__getPageStatistics = getPageStatistics
 window.__updateDicts = () => {
   document.querySelectorAll('w-mark-t').forEach(node => {
     node.remove()
-    transObjects = []
-    transAppearCache.clear()
   })
+  transObjects.forEach(obj => obj.range.detach())
+  transObjects = []
+  transAppearCache.clear()
   resetHighlight()
   readStorageAndHighlight()
 }
