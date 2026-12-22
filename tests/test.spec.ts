@@ -144,4 +144,106 @@ test.describe('Test extension', () => {
       .poll(() => getUnknownHighlightStats(page, 'wonderland'), { timeout: 10000 })
       .toEqual({ count: initialStats.count, uniqueCount: initialStats.count })
   })
+
+  test('inline Chinese translation stays aligned after streaming characterData updates', async ({ context, page }) => {
+    let [background] = context.serviceWorkers()
+    if (!background) background = await context.waitForEvent('serviceworker')
+
+    await background.evaluate(async () => {
+      const result = await chrome.storage.sync.get('settings')
+      const current = result.settings ?? {}
+      await chrome.storage.sync.set({
+        settings: { ...current, showCnTrans: true }
+      })
+    })
+
+    await loadLocalHTML(page)
+    await expect
+      .poll(async () => (await getUnknownHighlightStats(page, 'wonderland')).count, { timeout: 10000 })
+      .toBeGreaterThan(0)
+
+    await page.evaluate(async () => {
+      const host = document.createElement('div')
+      host.id = 'streaming-regression'
+      host.style.position = 'fixed'
+      host.style.top = '0'
+      host.style.left = '0'
+      host.style.background = '#fff'
+      host.style.zIndex = '99999'
+
+      const p = document.createElement('p')
+      p.id = 'stream-p'
+      p.append('那里')
+      const strong = document.createElement('strong')
+      strong.textContent = '批发大流量包'
+      p.append(strong)
+
+      const textNode = document.createTextNode('，自己套一层统一的 REST')
+      p.append(textNode)
+      host.append(p)
+      document.body.prepend(host)
+
+      // Allow MutationObserver microtask to process each streaming chunk before IntersectionObserver fires,
+      // mutating nodeValue like a streaming markdown renderer (which resets live Ranges to offset 0).
+      await Promise.resolve()
+      textNode.nodeValue = '，自己套一层统一的 RESTful'
+      await Promise.resolve()
+      textNode.nodeValue = '，自己套一层统一的 RESTful API 和更好用的文档/SDK 卖'
+
+      // Also verify multiple words in the same text node remain aligned.
+      const multi = document.createElement('p')
+      multi.id = 'multi-word-p'
+      multi.textContent = '前缀 ephemeral 中间 mellifluous 后缀'
+      host.append(multi)
+    })
+
+    const restfulMark = page.locator('#stream-p w-mark-t[data-word="restful"]')
+    await expect(restfulMark).toHaveCount(1, { timeout: 5000 })
+    await expect(page.locator('#stream-p w-mark-t[data-word="rest"]')).toHaveCount(0)
+
+    const streamLayout = await page.evaluate(() => {
+      const p = document.querySelector('#stream-p')!
+      return Array.from(p.childNodes).map(node => {
+        if (node.nodeType === Node.TEXT_NODE) return { type: 'text', value: node.nodeValue }
+        const el = node as HTMLElement
+        return { type: el.tagName.toLowerCase(), word: el.dataset.word ?? null, value: el.textContent }
+      })
+    })
+
+    const markIndex = streamLayout.findIndex(item => item.type === 'w-mark-t' && item.word === 'restful')
+    expect(markIndex).toBeGreaterThan(0)
+    expect(streamLayout[markIndex - 1]).toEqual({
+      type: 'text',
+      value: '，自己套一层统一的 RESTful'
+    })
+    expect(streamLayout[markIndex + 1]).toEqual({
+      type: 'text',
+      value: ' API 和更好用的文档/SDK 卖'
+    })
+
+    // Ensure stale collapsed (0, 0) ranges are not leaked in CSS.highlights
+    const restfulHighlightStats = await page.evaluate(() => {
+      const hl = CSS.highlights.get('wh-unknown')
+      if (!hl) return { matching: 0, collapsed: 0 }
+      let matching = 0
+      let collapsed = 0
+      hl.forEach(range => {
+        if (range.collapsed) collapsed++
+        if (range.toString().toLowerCase() === 'restful') matching++
+      })
+      return { matching, collapsed }
+    })
+    expect(restfulHighlightStats).toEqual({ matching: 1, collapsed: 0 })
+
+    // Verify multiple words in one text node both get aligned translations
+    await expect(page.locator('#multi-word-p w-mark-t[data-word="ephemeral"]')).toHaveCount(1, { timeout: 5000 })
+    await expect(page.locator('#multi-word-p w-mark-t[data-word="mellifluous"]')).toHaveCount(1, { timeout: 5000 })
+    const multiTextNodes = await page.evaluate(() => {
+      const p = document.querySelector('#multi-word-p')!
+      return Array.from(p.childNodes).map(n =>
+        n.nodeType === Node.TEXT_NODE ? n.nodeValue : `<${(n as HTMLElement).dataset.word}>`
+      )
+    })
+    expect(multiTextNodes).toEqual(['前缀 ephemeral', '<ephemeral>', ' 中间 mellifluous', '<mellifluous>', ' 后缀'])
+  })
 })
