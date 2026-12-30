@@ -1,8 +1,8 @@
-# Privacy policy for ReFlow - VocabularyLearning
+# Privacy policy for ReFlow - Learn English Vocabulary
 
 Last updated: 2026-12-08
 
-ReFlow - VocabularyLearning is a browser extension that highlights unfamiliar English words on web pages and shows dictionary definitions. The developer does not operate a backend server and does not collect, sell, or share your personal data.
+ReFlow - Learn English Vocabulary is a browser extension that highlights unfamiliar English words on web pages and shows dictionary definitions. The developer does not operate a backend server and does not collect, sell, or share your personal data.
 
 ## Data stored in your browser
 
@@ -18,7 +18,7 @@ This data stays in your browser profile unless you turn on a backup integration.
 
 ## Web page access
 
-ReFlow - VocabularyLearning runs a content script on web pages to scan visible English words and highlight terms above your selected vocabulary level. Page text is processed inside your browser. The extension does not send your browsing history or full page contents to the developer.
+ReFlow - Learn English Vocabulary runs a content script on web pages to scan visible English words and highlight terms above your selected vocabulary level. Page text is processed inside your browser. The extension does not send your browsing history or full page contents to the developer.
 
 ## Network requests to third-party services
 
@@ -34,7 +34,7 @@ Each third-party provider handles requests under its own privacy policy.
 
 ## Data sharing and limited use
 
-ReFlow - VocabularyLearning does not use advertising networks, tracking scripts, or third-party analytics. Data obtained from Google APIs is used only to back up and restore your own vocabulary list inside the extension, in accordance with the Chrome Web Store User Data Policy and Google API Services User Data Policy, including the Limited Use requirements.
+ReFlow - Learn English Vocabulary does not use advertising networks, tracking scripts, or third-party analytics. Data obtained from Google APIs is used only to back up and restore your own vocabulary list inside the extension, in accordance with the Chrome Web Store User Data Policy and Google API Services User Data Policy, including the Limited Use requirements.
 
 ## Deleting your data
 

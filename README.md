@@ -1,13 +1,13 @@
 <p align="center">
    <br/>
-   <img width="128px" src="./public/icon.png" alt="ReFlow - VocabularyLearning icon" />
-   <h3 align="center">ReFlow - VocabularyLearning</h3>
-   <p align="center">Highlight and learn unfamiliar English words on any web page.</p>
+   <img width="128px" src="./public/icon.png" alt="ReFlow - Learn English Vocabulary icon" />
+   <h3 align="center">ReFlow - Learn English Vocabulary</h3>
+   <p align="center">Learn English through the things you already read and watch.</p>
 </p>
 
 ## How it works
 
-ReFlow - VocabularyLearning highlights unfamiliar English words on web pages and YouTube subtitles. Hover over a highlighted word to open the dictionary card, save its sentence context, or mark the word as known so it is no longer highlighted.
+ReFlow - Learn English Vocabulary helps you learn unfamiliar English words on web pages and YouTube subtitles. Inline Chinese word meanings are enabled by default, with no colored highlight style. Choose a highlight style in Settings if you prefer. Hover over an unfamiliar word to look it up, save its sentence context, or mark the word as known.
 
 <img style="max-width: 100%;" src="./screenshots/store-highlight.png" alt="In-page vocabulary highlighting and lookup" />
 

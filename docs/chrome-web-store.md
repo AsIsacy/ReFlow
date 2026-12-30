@@ -1,6 +1,6 @@
 # Chrome Web Store submission guide
 
-Use this reference when filling out the Chrome Web Store Developer Dashboard for `ReFlow - VocabularyLearning`.
+Use this reference when filling out the Chrome Web Store Developer Dashboard for `ReFlow - Learn English Vocabulary`.
 
 ## 1. Upload draft and configure Google Drive OAuth
 
@@ -12,7 +12,7 @@ Follow these steps in order if you want Google Drive backup (`chrome.identity.ge
 4. Copy the 32-character Extension ID that Chrome Web Store assigns to your draft item. You can find it in the dashboard URL and on the item overview header.
 5. Open the [Google Cloud Console](https://console.cloud.google.com/) and create or select a project.
 6. Open **APIs & Services > Library**, search for **Google Drive API**, and click **Enable**.
-7. Open **APIs & Services > OAuth consent screen**. Choose **External**, fill in the app name (`ReFlow - VocabularyLearning`) and support email, and add the non-sensitive scope `https://www.googleapis.com/auth/drive.file`.
+7. Open **APIs & Services > OAuth consent screen**. Choose **External**, fill in the app name (`ReFlow - Learn English Vocabulary`) and support email, and add the non-sensitive scope `https://www.googleapis.com/auth/drive.file`.
 8. Open **APIs & Services > Credentials**, click **Create Credentials > OAuth client ID**, select **Chrome Extension** as the application type, and paste your 32-character Extension ID into **Item ID**.
 9. Copy the generated Client ID (`<id>.apps.googleusercontent.com`) and replace `oauth2.client_id` in `manifest.json`.
 10. Run `pnpm zip` again, upload the new `release.zip` on the **Package** tab to replace the draft package, then complete the Store Listing and Privacy Practices tabs below before submitting for review.
@@ -21,19 +21,39 @@ If you decide not to ship Google Drive sync, remove the `oauth2` block and the `
 
 ## 2. Store listing copy
 
-- **Name:** `ReFlow - VocabularyLearning`
-- **Summary (132 chars max):** `Highlight and learn unfamiliar English words on any web page with instant dictionaries, context saving, and vocabulary review.`
+- **Name:** `ReFlow - Learn English Vocabulary`
+- **Summary (132 chars max):** `Learn English as you browse. See inline Chinese meanings, look up unfamiliar words, and save context from web pages and YouTube.`
 - **Category:** Education (or Productivity)
 - **Language:** English
 - **Icon:** `public/icon.png` (128x128 PNG)
 - **Screenshots:** `screenshots/store-highlight.png`, `screenshots/store-options.png`, and `screenshots/store-words.png` (1280x800, 24-bit RGB PNG, no alpha channel)
 - **Privacy policy URL:** `https://github.com/AsIsacy/ReFlow/blob/main/PRIVACY.md`
 
+### Full description (paste into Store listing in the Developer Dashboard)
+
+Learn English through the things you already read and watch.
+
+ReFlow turns everyday browsing into a personalized vocabulary learning experience. Get inline Chinese meanings for unfamiliar English words without interrupting your reading, and focus on the words you actually need to learn.
+
+• Read in English without losing your flow. See concise Chinese word meanings as you read, look up unfamiliar words on web pages and YouTube subtitles, and choose an optional highlight style.
+
+• Focus on your vocabulary level. Choose which vocabulary levels to study and mark words as known so they no longer distract you.
+
+• Learn words in context. Save words with their original sentences, then revisit them in your vocabulary manager or Chrome side panel.
+
+• Keep reading. Use Zen mode and keyboard shortcuts to quickly update your known words.
+
+• Keep your vocabulary yours. ReFlow has no developer-operated backend or tracking analytics. Optional backups let you keep your vocabulary in Google Drive or GitHub Gist.
+
+Whether you are reading articles, exploring documentation, or watching YouTube, build vocabulary from real English instead of isolated word lists.
+
+Source code: https://github.com/AsIsacy/ReFlow
+
 ## 3. Privacy practices and permission justifications
 
 ### Single purpose description
 
-`ReFlow - VocabularyLearning highlights unfamiliar English words on web pages and YouTube subtitles, shows dictionary definitions on hover or double-click, and lets users track known words and review saved contexts.`
+`ReFlow - Learn English Vocabulary highlights unfamiliar English words on web pages and YouTube subtitles, shows dictionary definitions on hover or double-click, and lets users track known words and review saved contexts.`
 
 ### Permission justifications
 

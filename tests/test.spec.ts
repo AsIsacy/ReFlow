@@ -61,6 +61,27 @@ async function getUnknownHighlightStats(page: Page, word: string) {
 }
 
 test.describe('Test extension', () => {
+  test('fresh installs default to no highlight style and inline Chinese translations', async ({ page, extensionId }) => {
+    await page.goto(`chrome-extension://${extensionId}/src/options.html`)
+    const style = page.locator('select').filter({ has: page.locator('option[value="none"]') })
+    const chinese = page.locator('#showCnTrans')
+    await expect(style).toHaveValue('none')
+    await expect(chinese).toBeChecked()
+
+    // The new defaults must not override explicit user preferences on later visits.
+    await style.selectOption('background')
+    await chinese.uncheck()
+    await expect.poll(async () => {
+      return page.evaluate(async () => {
+        const { settings } = await chrome.storage.sync.get('settings')
+        return [settings?.markStyle, settings?.showCnTrans]
+      })
+    }).toEqual(['background', false])
+    await page.reload()
+    await expect(style).toHaveValue('background')
+    await expect(chinese).not.toBeChecked()
+  })
+
   test('load correctly', async ({ page }) => {
     await loadLocalHTML(page)
     const title = await page.locator('css=title').innerText()
