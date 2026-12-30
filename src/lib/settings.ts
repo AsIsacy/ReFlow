@@ -29,11 +29,11 @@ export const MarkStyles = [
 
 export const DEFAULT_SETTINGS = {
   colors: ['#9FB0EF', '#C175D8'],
-  markStyle: 'background' as (typeof MarkStyles)[number],
+  markStyle: 'none' as (typeof MarkStyles)[number],
   blacklist: [] as string[],
   dictTabs: DEFAULT_DICTS,
   dictOrder: Object.keys(DEFAULT_DICTS) as DictName[],
-  showCnTrans: false,
+  showCnTrans: true,
   autoPronounce: false,
   showBadgeCount: false,
   preload: true,

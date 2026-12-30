@@ -1,8 +1,8 @@
 {
   "name": "reflow",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "author": "AsIsacy",
-  "description": "Highlight and learn unfamiliar English words on any web page",
+  "description": "Learn English as you browse. See inline Chinese meanings, look up unfamiliar words, and save context from web pages and YouTube.",
   "type": "module",
   "license": "MIT",
   "keywords": [
