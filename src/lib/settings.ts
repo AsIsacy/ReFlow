@@ -151,14 +151,27 @@ function hasUnmigratedLegacyFields(raw?: Record<string, any>): boolean {
   )
 }
 
+export type SettingsV2Envelope = {
+  data: SettingType
+  updatedAt: number
+}
+
+export function unwrapSettingsV2(raw: unknown): Record<string, any> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const obj = raw as Record<string, any>
+  if ('data' in obj && obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)) {
+    return obj.data as Record<string, any>
+  }
+  return obj
+}
+
 /**
  * Single serialized queue in the background service worker for ALL:
- * - OpenAI credential mutations & proxy approvals
- * - Legacy sync-credential migrations (strictly isolated on legacy `StorageKey.settings`)
- * - Regular preference writes (`applySettingsPatchInBackground`, `replaceSettingsInBackground`, `mergeSetting`)
- *   persisted strictly to the credential-free `StorageKey.settings_v2` key.
+ * - OpenAI credential mutations, proxy approvals & explicit legacy sync credential cleanup
+ * - Read-only legacy sync-credential import
+ * - Modern preference writes (`applySettingsPatchInBackground`, `replaceSettingsInBackground`, `mergeSetting`)
+ *   persisted strictly to the self-versioned, credential-free `StorageKey.settings_v2` envelope.
  */
-export const LEGACY_MIGRATION_RETRY_ALARM = 'RETRY_LEGACY_CREDENTIAL_MIGRATION'
 let credentialOpChain: Promise<unknown> = Promise.resolve()
 
 export function runCredentialOperation<T>(task: () => Promise<T>): Promise<T> {
@@ -167,28 +180,49 @@ export function runCredentialOperation<T>(task: () => Promise<T>): Promise<T> {
   return next
 }
 
-function scheduleLegacyMigrationRetry() {
-  if (typeof chrome !== 'undefined' && chrome.alarms?.create) {
-    try {
-      const result = chrome.alarms.create(LEGACY_MIGRATION_RETRY_ALARM, { delayInMinutes: 1 }) as any
-      if (result && typeof result.catch === 'function') {
-        result.catch(() => {})
+export async function readSyncedSettingsWithTimestamp(): Promise<{
+  settings: SettingType
+  updatedAt: number
+  hasV2: boolean
+}> {
+  if (typeof chrome === 'undefined' || !chrome.storage?.sync) {
+    return { settings: sanitizeSettingsForSync(undefined), updatedAt: 0, hasV2: false }
+  }
+  const res = await chrome.storage.sync.get([
+    StorageKey.settings_v2,
+    StorageKey.settings,
+    StorageKey.settings_update_timestamp
+  ])
+  const rawV2 = res[StorageKey.settings_v2]
+  if (rawV2 && typeof rawV2 === 'object' && !Array.isArray(rawV2)) {
+    if ('data' in rawV2 && rawV2.data && typeof rawV2.data === 'object' && typeof rawV2.updatedAt === 'number') {
+      return {
+        settings: sanitizeSettingsForSync(rawV2.data),
+        updatedAt: rawV2.updatedAt,
+        hasV2: true
       }
-    } catch {
-      // Ignore alarm scheduling errors in non-extension test environments
     }
+    return {
+      settings: sanitizeSettingsForSync(rawV2),
+      updatedAt:
+        typeof res[StorageKey.settings_update_timestamp] === 'number'
+          ? res[StorageKey.settings_update_timestamp]
+          : 0,
+      hasV2: true
+    }
+  }
+  return {
+    settings: sanitizeSettingsForSync(res[StorageKey.settings]),
+    updatedAt:
+      typeof res[StorageKey.settings_update_timestamp] === 'number'
+        ? res[StorageKey.settings_update_timestamp]
+        : 0,
+    hasV2: false
   }
 }
 
 export async function readSyncedSettings(): Promise<SettingType> {
-  if (typeof chrome === 'undefined' || !chrome.storage?.sync) {
-    return sanitizeSettingsForSync(undefined)
-  }
-  const res = await chrome.storage.sync.get([StorageKey.settings_v2, StorageKey.settings])
-  if (res[StorageKey.settings_v2] && typeof res[StorageKey.settings_v2] === 'object') {
-    return sanitizeSettingsForSync(res[StorageKey.settings_v2])
-  }
-  return sanitizeSettingsForSync(res[StorageKey.settings])
+  return (await readSyncedSettingsWithTimestamp()).settings
 }
 
 export async function getOpenAICredentialsState(): Promise<OpenAICredentialsState> {
@@ -197,6 +231,10 @@ export async function getOpenAICredentialsState(): Promise<OpenAICredentialsStat
     StorageKey.openai_api_proxy,
     StorageKey.openai_pending_proxy
   ])
+  const rawLegacy =
+    typeof chrome !== 'undefined' && chrome.storage?.sync
+      ? ((await getSyncValue(StorageKey.settings)) as Record<string, any> | undefined)
+      : undefined
   const rawProxy = typeof locals[StorageKey.openai_api_proxy] === 'string' ? locals[StorageKey.openai_api_proxy] : ''
   const rawPending =
     typeof locals[StorageKey.openai_pending_proxy] === 'string' ? locals[StorageKey.openai_pending_proxy] : ''
@@ -204,12 +242,17 @@ export async function getOpenAICredentialsState(): Promise<OpenAICredentialsStat
   return {
     apiKey: typeof locals[StorageKey.openai_api_key] === 'string' ? locals[StorageKey.openai_api_key] : '',
     apiProxy: rawProxy && isValidOpenAIApiProxy(rawProxy) ? rawProxy : DEFAULT_OPENAI_API_PROXY,
-    pendingProxy: rawPending && isValidOpenAIApiProxy(rawPending) ? rawPending : ''
+    pendingProxy: rawPending && isValidOpenAIApiProxy(rawPending) ? rawPending : '',
+    hasLegacySyncCredentials: hasUnmigratedLegacyFields(rawLegacy)
   }
 }
 
 export function applyOpenAICredentialsUpdate(payload: OpenAICredentialsPayload): Promise<OpenAICredentialsState> {
   return runCredentialOperation(async () => {
+    if (payload.purgeLegacySyncCredentials) {
+      await purgeLegacyCredentialsLocked()
+    }
+
     const current = await getOpenAICredentialsState()
     const toSet: Record<string, any> = {}
     const toRemove: string[] = []
@@ -282,147 +325,116 @@ export function applyOpenAICredentialsUpdate(payload: OpenAICredentialsPayload):
     return {
       apiKey: nextKey,
       apiProxy: nextProxy,
-      pendingProxy: nextPending
+      pendingProxy: nextPending,
+      hasLegacySyncCredentials: current.hasLegacySyncCredentials
     }
   })
 }
 
 /**
- * Internal helper — MUST be called inside `runCredentialOperation`.
- * Strictly operates on the legacy `StorageKey.settings` key so modern preference writes
- * to `StorageKey.settings_v2` can never race with or overwrite legacy credentials arriving
- * from older devices over Chrome Sync.
- * Loops up to 5 passes; if unmigrated legacy fields keep arriving after 5 passes, leaves
- * them untouched in `StorageKey.settings` and schedules a retry alarm.
+ * Strictly READ-ONLY on legacy `chrome.storage.sync.settings`.
+ * Copies any legacy credentials into local / dedicated keys without ever overwriting
+ * `StorageKey.settings` so an uncoordinated legacy Chrome Sync device can never have a
+ * late-arriving API key clobbered by background migration.
  */
-async function migrateLegacyCredentialsLocked(): Promise<{ pending: boolean }> {
+async function importLegacyCredentialsLocked(): Promise<{ hasLegacySyncCredentials: boolean }> {
   if (typeof chrome === 'undefined' || !chrome.storage?.sync || !chrome.storage?.local) {
-    return { pending: false }
+    return { hasLegacySyncCredentials: false }
   }
 
-  for (let pass = 0; pass < 5; pass++) {
-    const rawSettings = (await getSyncValue(StorageKey.settings)) as Record<string, any> | undefined
-    if (!hasUnmigratedLegacyFields(rawSettings)) return { pending: false }
-
-    const legacyApiKey = typeof rawSettings!.openai?.apiKey === 'string' ? rawSettings!.openai.apiKey.trim() : ''
-    const legacyApiProxy =
-      typeof rawSettings!.openai?.apiProxy === 'string' ? rawSettings!.openai.apiProxy.trim() : ''
-    const legacyGithubToken =
-      typeof rawSettings!.githubToken === 'string' ? rawSettings!.githubToken.trim() : ''
-    const legacyGithubGistId =
-      typeof rawSettings!.githubGistId === 'string' ? rawSettings!.githubGistId.trim() : ''
-
-    const currentLocal = await getOpenAICredentialsState()
-    const localToSet: Record<string, any> = {}
-
-    if (legacyApiKey && !currentLocal.apiKey) {
-      localToSet[StorageKey.openai_api_key] = legacyApiKey
-    }
-
-    // Park migrated custom HTTPS proxy as pending so user must explicitly approve the exact URL.
-    if (
-      legacyApiProxy &&
-      legacyApiProxy !== DEFAULT_OPENAI_API_PROXY &&
-      isValidOpenAIApiProxy(legacyApiProxy) &&
-      currentLocal.apiProxy === DEFAULT_OPENAI_API_PROXY &&
-      currentLocal.pendingProxy !== legacyApiProxy
-    ) {
-      localToSet[StorageKey.openai_pending_proxy] = legacyApiProxy
-    }
-
-    if (Object.keys(localToSet).length > 0) {
-      await chrome.storage.local.set(localToSet)
-      if (localToSet[StorageKey.openai_api_key]) {
-        const verified = await getOpenAICredentialsState()
-        if (verified.apiKey !== localToSet[StorageKey.openai_api_key]) {
-          throw new Error('Failed to verify local OpenAI API key persistence before scrubbing sync settings')
-        }
-      }
-    }
-
-    if (legacyGithubToken && !(await getGithubToken())) {
-      await setGithubToken(legacyGithubToken)
-    }
-
-    if (legacyGithubGistId && !(await getGithubGistId())) {
-      await setGithubGistId(legacyGithubGistId)
-    }
-
-    // Re-read latest legacy sync.settings and ONLY scrub fields matching exact values we migrated.
-    const latestRaw = (await getSyncValue(StorageKey.settings)) as Record<string, any> | undefined
-    if (!latestRaw || typeof latestRaw !== 'object') return { pending: false }
-
-    const nextSync: Record<string, any> = JSON.parse(JSON.stringify(latestRaw))
-    let changed = false
-
-    if ('githubToken' in nextSync) {
-      const cur = typeof nextSync.githubToken === 'string' ? nextSync.githubToken.trim() : ''
-      if (cur === legacyGithubToken) {
-        delete nextSync.githubToken
-        changed = true
-      }
-    }
-    if ('githubGistId' in nextSync) {
-      const cur = typeof nextSync.githubGistId === 'string' ? nextSync.githubGistId.trim() : ''
-      if (cur === legacyGithubGistId) {
-        delete nextSync.githubGistId
-        changed = true
-      }
-    }
-    if (nextSync.openai && typeof nextSync.openai === 'object') {
-      if ('apiKey' in nextSync.openai) {
-        const cur = typeof nextSync.openai.apiKey === 'string' ? nextSync.openai.apiKey.trim() : ''
-        if (cur === legacyApiKey) {
-          delete nextSync.openai.apiKey
-          changed = true
-        }
-      }
-      if ('apiProxy' in nextSync.openai) {
-        const cur = typeof nextSync.openai.apiProxy === 'string' ? nextSync.openai.apiProxy.trim() : ''
-        if (cur === legacyApiProxy) {
-          delete nextSync.openai.apiProxy
-          changed = true
-        }
-      }
-    }
-
-    if (changed) {
-      await chrome.storage.sync.set({ [StorageKey.settings]: nextSync })
-    }
-
-    if (!hasUnmigratedLegacyFields(nextSync)) {
-      return { pending: false }
-    }
-    // Otherwise another legacy credential arrived mid-migration; loop to migrate it.
+  const rawSettings = (await getSyncValue(StorageKey.settings)) as Record<string, any> | undefined
+  if (!hasUnmigratedLegacyFields(rawSettings)) {
+    return { hasLegacySyncCredentials: false }
   }
 
-  const remaining = (await getSyncValue(StorageKey.settings)) as Record<string, any> | undefined
-  if (hasUnmigratedLegacyFields(remaining)) {
-    scheduleLegacyMigrationRetry()
-    return { pending: true }
+  const legacyApiKey = typeof rawSettings!.openai?.apiKey === 'string' ? rawSettings!.openai.apiKey.trim() : ''
+  const legacyApiProxy =
+    typeof rawSettings!.openai?.apiProxy === 'string' ? rawSettings!.openai.apiProxy.trim() : ''
+  const legacyGithubToken =
+    typeof rawSettings!.githubToken === 'string' ? rawSettings!.githubToken.trim() : ''
+  const legacyGithubGistId =
+    typeof rawSettings!.githubGistId === 'string' ? rawSettings!.githubGistId.trim() : ''
+
+  const currentLocal = await getOpenAICredentialsState()
+  const localToSet: Record<string, any> = {}
+
+  if (legacyApiKey && !currentLocal.apiKey) {
+    localToSet[StorageKey.openai_api_key] = legacyApiKey
   }
-  return { pending: false }
+
+  // Park migrated custom HTTPS proxy as pending so user must explicitly approve the exact URL.
+  if (
+    legacyApiProxy &&
+    legacyApiProxy !== DEFAULT_OPENAI_API_PROXY &&
+    isValidOpenAIApiProxy(legacyApiProxy) &&
+    currentLocal.apiProxy === DEFAULT_OPENAI_API_PROXY &&
+    currentLocal.pendingProxy !== legacyApiProxy
+  ) {
+    localToSet[StorageKey.openai_pending_proxy] = legacyApiProxy
+  }
+
+  if (Object.keys(localToSet).length > 0) {
+    await chrome.storage.local.set(localToSet)
+    if (localToSet[StorageKey.openai_api_key]) {
+      const verified = await getOpenAICredentialsState()
+      if (verified.apiKey !== localToSet[StorageKey.openai_api_key]) {
+        throw new Error('Failed to verify local OpenAI API key persistence')
+      }
+    }
+  }
+
+  if (legacyGithubToken && !(await getGithubToken())) {
+    await setGithubToken(legacyGithubToken)
+  }
+
+  if (legacyGithubGistId && !(await getGithubGistId())) {
+    await setGithubGistId(legacyGithubGistId)
+  }
+
+  return { hasLegacySyncCredentials: true }
 }
 
-export function migrateLegacyCredentialsFromSync(): Promise<{ pending: boolean }> {
+/**
+ * Explicit user-initiated compatibility cleanup of deprecated legacy credential fields
+ * from `chrome.storage.sync.settings` (invoked only after user confirms devices are upgraded).
+ * Always imports and verifies local persistence first before removing legacy credential fields.
+ */
+async function purgeLegacyCredentialsLocked(): Promise<void> {
+  if (typeof chrome === 'undefined' || !chrome.storage?.sync || !chrome.storage?.local) return
+
+  await importLegacyCredentialsLocked()
+
+  const rawSettings = (await getSyncValue(StorageKey.settings)) as Record<string, any> | undefined
+  if (!hasUnmigratedLegacyFields(rawSettings)) return
+
+  const scrubbed = sanitizeSettingsForSync(rawSettings)
+  await chrome.storage.sync.set({ [StorageKey.settings]: scrubbed })
+}
+
+export function migrateLegacyCredentialsFromSync(): Promise<{ hasLegacySyncCredentials: boolean }> {
   return runCredentialOperation(async () => {
-    return await migrateLegacyCredentialsLocked()
+    return await importLegacyCredentialsLocked()
+  })
+}
+
+export function purgeLegacyCredentialsFromSync(): Promise<void> {
+  return runCredentialOperation(async () => {
+    await purgeLegacyCredentialsLocked()
   })
 }
 
 /**
  * Single authoritative background writer for modern credential-free settings (`StorageKey.settings_v2`).
- * Never writes to the legacy `StorageKey.settings` key so late-arriving credentials from older
- * Chrome Sync devices can never be clobbered by preference edits.
+ * Embeds `updatedAt` directly inside the v2 envelope so legacy `settings_update_timestamp` writes
+ * from older devices can never distort v2 preference version comparisons.
  */
 export function applySettingsPatchInBackground(
   patch: Partial<SettingType>,
   updateTime: number = Date.now()
 ): Promise<SettingType> {
   return runCredentialOperation(async () => {
-    await migrateLegacyCredentialsLocked()
-    const existingV2 = await getSyncValue(StorageKey.settings_v2)
-    const base = await readSyncedSettings()
+    await importLegacyCredentialsLocked()
+    const { settings: base, hasV2 } = await readSyncedSettingsWithTimestamp()
     const merged: Record<string, any> = {
       ...base,
       ...patch
@@ -435,10 +447,9 @@ export function applySettingsPatchInBackground(
     }
     const sanitized = sanitizeSettingsForSync(merged)
     setSettings(sanitized)
-    if (!existingV2 || !isSettingsEqual(sanitized, base)) {
+    if (!hasV2 || !isSettingsEqual(sanitized, base)) {
       await chrome.storage.sync.set({
-        [StorageKey.settings_v2]: sanitized,
-        [StorageKey.settings_update_timestamp]: updateTime
+        [StorageKey.settings_v2]: { data: sanitized, updatedAt: updateTime } satisfies SettingsV2Envelope
       })
     }
     return sanitized
@@ -450,12 +461,11 @@ export function replaceSettingsInBackground(
   updateTime: number = Date.now()
 ): Promise<SettingType> {
   return runCredentialOperation(async () => {
-    await migrateLegacyCredentialsLocked()
+    await importLegacyCredentialsLocked()
     const sanitized = sanitizeSettingsForSync(values)
     setSettings(sanitized)
     await chrome.storage.sync.set({
-      [StorageKey.settings_v2]: sanitized,
-      [StorageKey.settings_update_timestamp]: updateTime
+      [StorageKey.settings_v2]: { data: sanitized, updatedAt: updateTime } satisfies SettingsV2Envelope
     })
     return sanitized
   })
@@ -472,12 +482,11 @@ export function mergeSetting(
   gdriveSettingTime: number = 0
 ): Promise<readonly [SettingType, number]> {
   return runCredentialOperation(async () => {
-    // Re-read the latest live settings & timestamp INSIDE the serialized queue so
-    // any local edits made while the cloud backup was downloading are never overwritten.
-    await migrateLegacyCredentialsLocked()
-    const existingV2 = await getSyncValue(StorageKey.settings_v2)
-    const liveSyncTime = (await getSyncValue(StorageKey.settings_update_timestamp)) ?? 0
-    const liveSanitized = await readSyncedSettings()
+    // Re-read the latest live settings & v2 timestamp INSIDE the serialized queue so
+    // any local edits made while the cloud backup was downloading are never overwritten,
+    // and legacy `settings_update_timestamp` writes never mask v2 timestamps.
+    await importLegacyCredentialsLocked()
+    const { settings: liveSanitized, updatedAt: liveSyncTime, hasV2 } = await readSyncedSettingsWithTimestamp()
 
     let mergedSettings: SettingType = JSON.parse(JSON.stringify(DEFAULT_SETTINGS))
     const settingsList =
@@ -488,12 +497,13 @@ export function mergeSetting(
     }
     mergedSettings = sanitizeSettingsForSync(mergedSettings)
 
-    const changed = !existingV2 || !isSettingsEqual(mergedSettings, liveSanitized)
-    const updateTime = changed ? Math.max(Date.now(), liveSyncTime, gdriveSettingTime) : Math.max(liveSyncTime, gdriveSettingTime)
+    const changed = !hasV2 || !isSettingsEqual(mergedSettings, liveSanitized)
+    const updateTime = changed
+      ? Math.max(Date.now(), liveSyncTime, gdriveSettingTime)
+      : Math.max(liveSyncTime, gdriveSettingTime)
     if (changed) {
       await chrome.storage.sync.set({
-        [StorageKey.settings_v2]: mergedSettings,
-        [StorageKey.settings_update_timestamp]: updateTime
+        [StorageKey.settings_v2]: { data: mergedSettings, updatedAt: updateTime } satisfies SettingsV2Envelope
       })
     }
     setSettings(mergedSettings)
@@ -567,8 +577,9 @@ export function initSettings() {
   const listener = (changes: { [key: string]: chrome.storage.StorageChange }, namespace: string) => {
     if (namespace !== 'sync') return
     if (changes[StorageKey.settings_v2]) {
-      const { oldValue, newValue } = changes[StorageKey.settings_v2]
-      applySettingChange(oldValue, newValue)
+      const oldVal = unwrapSettingsV2(changes[StorageKey.settings_v2].oldValue)
+      const newVal = unwrapSettingsV2(changes[StorageKey.settings_v2].newValue)
+      applySettingChange(oldVal, newVal)
     } else if (changes[StorageKey.settings]) {
       const { oldValue, newValue } = changes[StorageKey.settings]
       getSyncValue(StorageKey.settings_v2).then(v2 => {

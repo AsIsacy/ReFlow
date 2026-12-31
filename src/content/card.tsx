@@ -37,7 +37,8 @@ import {
   getFaviconByDomain,
   settings,
   explode,
-  isMatchURLPattern
+  isMatchURLPattern,
+  unwrapSettingsV2
 } from '../lib'
 import { readBlacklist } from '../lib/blacklist'
 
@@ -95,8 +96,8 @@ export const WhCard = customElement('wh-card', () => {
   const onStorageChanged = (changes: { [key: string]: chrome.storage.StorageChange }, namespace: string) => {
     if (namespace !== 'sync') return
     if (changes[StorageKey.settings_v2]) {
-      const oldBlacklist = changes[StorageKey.settings_v2].oldValue?.blacklist ?? []
-      const newBlacklist = changes[StorageKey.settings_v2].newValue?.blacklist ?? []
+      const oldBlacklist = unwrapSettingsV2(changes[StorageKey.settings_v2].oldValue)?.blacklist ?? []
+      const newBlacklist = unwrapSettingsV2(changes[StorageKey.settings_v2].newValue)?.blacklist ?? []
       if (JSON.stringify(oldBlacklist) !== JSON.stringify(newBlacklist)) {
         syncSiteEnabledState(Array.isArray(newBlacklist) ? newBlacklist : [])
       }

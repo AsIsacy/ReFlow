@@ -9,6 +9,8 @@ export type OpenAICredentialsPayload = {
   approvePendingProxy?: string
   /** Exact pending proxy URL displayed in UI; must match stored pendingProxy to dismiss. */
   dismissPendingProxy?: string
+  /** Explicit user-confirmed cleanup of deprecated legacy credentials from chrome.storage.sync.settings. */
+  purgeLegacySyncCredentials?: boolean
   onlyIfEmpty?: boolean
 }
 
@@ -16,6 +18,7 @@ export type OpenAICredentialsState = {
   apiKey: string
   apiProxy: string
   pendingProxy: string
+  hasLegacySyncCredentials: boolean
 }
 
 export type SettingsPatchPayload = {

@@ -69,8 +69,10 @@ export enum StorageKey {
   'gdrive_sync_enabled' = 'gdrive_sync_enabled',
   'known_mutations' = 'known_mutations',
   'inferred_known_mutations' = 'inferred_known_mutations',
+  'pending_sync_flips' = 'pending_sync_flips',
+  'last_committed_unindexed' = 'last_committed_unindexed',
   'known_sync_ops' = 'known_sync_ops',
-  'known_sync_meta' = 'known_sync_meta',
+  'known_sync_commit' = 'known_sync_commit',
   'context_tombstones' = 'context_tombstones',
   'unindexed_known' = 'unindexed_known'
 }

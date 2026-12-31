@@ -14,6 +14,7 @@ export const OpenAISetting = () => {
   const [apiProxy, setApiProxy] = createSignal(DEFAULT_OPENAI_API_PROXY)
   const [savedApiProxy, setSavedApiProxy] = createSignal(DEFAULT_OPENAI_API_PROXY)
   const [pendingProxy, setPendingProxy] = createSignal('')
+  const [hasLegacySyncCredentials, setHasLegacySyncCredentials] = createSignal(false)
   const [proxyError, setProxyError] = createSignal('')
 
   onMount(() => {
@@ -22,9 +23,14 @@ export const OpenAISetting = () => {
       setApiProxy(state.apiProxy)
       setSavedApiProxy(state.apiProxy)
       setPendingProxy(state.pendingProxy)
+      setHasLegacySyncCredentials(state.hasLegacySyncCredentials)
     })
 
     const onStorageChange = (changes: { [key: string]: chrome.storage.StorageChange }, namespace: string) => {
+      if (namespace === 'sync' && changes[StorageKey.settings]) {
+        getOpenAICredentialsState().then(state => setHasLegacySyncCredentials(state.hasLegacySyncCredentials))
+        return
+      }
       if (namespace !== 'local') return
       if (changes[StorageKey.openai_api_key]) {
         setApiKey(changes[StorageKey.openai_api_key].newValue || '')
@@ -84,6 +90,19 @@ export const OpenAISetting = () => {
     if (!expected) return
     const res = await sendMessage(Messages.set_openai_credentials, { dismissPendingProxy: expected }, 'background')
     setPendingProxy(res.state.pendingProxy)
+    setHasLegacySyncCredentials(res.state.hasLegacySyncCredentials)
+    setProxyError(res.ok ? '' : res.error)
+  }
+
+  const onPurgeLegacySyncCredentials = async () => {
+    const res = await sendMessage(
+      Messages.set_openai_credentials,
+      { purgeLegacySyncCredentials: true },
+      'background'
+    )
+    setApiKey(res.state.apiKey)
+    setPendingProxy(res.state.pendingProxy)
+    setHasLegacySyncCredentials(res.state.hasLegacySyncCredentials)
     setProxyError(res.ok ? '' : res.error)
   }
 
@@ -190,6 +209,17 @@ export const OpenAISetting = () => {
                     Dismiss
                   </button>
                 </div>
+              </div>
+            </Show>
+            <Show when={hasLegacySyncCredentials()}>
+              <div class="alert py-2 px-3 text-xs flex flex-col items-start gap-2 mt-1">
+                <span class="text-left">
+                  Legacy credentials still exist in Chrome Sync from an older version. After upgrading all synced
+                  browsers to v1.2.5+, you can remove them from Chrome Sync.
+                </span>
+                <button type="button" class="btn btn-xs btn-outline" onclick={onPurgeLegacySyncCredentials}>
+                  Remove legacy credentials from Sync
+                </button>
               </div>
             </Show>
           </div>

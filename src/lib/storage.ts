@@ -34,9 +34,10 @@ export function runStorageOperation<T>(task: () => Promise<T>): Promise<T> {
 
 const REMOVED_SENTINEL = '__REFLOW_SYNC_REMOVED__'
 const SYNC_OPS_MAX_BYTES = 6000
+const CHUNK_MAX_EXCEPTION_OPS = 100
+const MAX_RECENT_COMMITTED_TX = 32
 export const SYNC_OPS_SHARD_PREFIX = '_o_'
-const MAX_SYNC_OPS_OVERFLOW_SHARDS = 5
-const SYNC_OPS_HISTORY_SHARD_CAP = 2
+const MAX_SYNC_OPS_OVERFLOW_SHARDS = 3
 export const SYNC_OPS_SHARD_KEYS: string[] = [
   StorageKey.known_sync_ops,
   ...Array.from({ length: MAX_SYNC_OPS_OVERFLOW_SHARDS }, (_, i) => `${SYNC_OPS_SHARD_PREFIX}${i + 1}`)
@@ -46,13 +47,18 @@ type SyncWordOp = {
   w: string
   s: 'k' | 'u'
   t: number
+  tx?: string
   p?: 1
 }
 
-type SyncOpsMeta = {
-  v: number
-  seq: number
+export type SyncCommitRecord = {
+  v: 2
+  txId: string
+  recentTx: string[]
   ts: number
+  defaultTs: number
+  unindexedHash: string
+  seq: number
 }
 
 type InferredMutationEntry = {
@@ -62,6 +68,7 @@ type InferredMutationEntry = {
 }
 
 type InferredMutationMap = Record<string, InferredMutationEntry>
+type PendingSyncFlipMap = Record<string, { state: 'known' | 'unknown'; seenAt: number }>
 
 /**
  * Tracks sync key values just written by local projection/restore/migration operations so
@@ -69,12 +76,6 @@ type InferredMutationMap = Record<string, InferredMutationEntry>
  * user edit from another device with a forged newer timestamp.
  */
 const expectedProjectionSignatures = new Map<string, string>()
-
-/**
- * Defers unmatched bitmap/unindexed flips when syncing with modern clients until the
- * paired per-word `known_sync_ops` metadata arrives, preventing forged global timestamps.
- */
-const pendingSyncFlips = new Map<string, { state: 'known' | 'unknown'; fallbackTs: number }>()
 
 function encodeProjectionSignature(value: unknown): string {
   return value === undefined ? REMOVED_SENTINEL : JSON.stringify(value)
@@ -105,7 +106,6 @@ function consumeMatchingProjectionWrite(key: string, newValue: unknown): boolean
 
 export function clearExpectedProjectionSignatures() {
   expectedProjectionSignatures.clear()
-  pendingSyncFlips.clear()
 }
 
 function isValidSyncOp(op: any): op is SyncWordOp {
@@ -117,6 +117,34 @@ function isValidSyncOp(op: any): op is SyncWordOp {
       typeof op.t === 'number' &&
       Number.isFinite(op.t)
   )
+}
+
+function isValidSyncCommit(raw: any): raw is SyncCommitRecord {
+  return Boolean(
+    raw &&
+      typeof raw === 'object' &&
+      raw.v === 2 &&
+      typeof raw.txId === 'string' &&
+      raw.txId.length > 0 &&
+      typeof raw.ts === 'number' &&
+      Number.isFinite(raw.ts) &&
+      typeof raw.defaultTs === 'number' &&
+      Number.isFinite(raw.defaultTs) &&
+      typeof raw.unindexedHash === 'string'
+  )
+}
+
+function computeUnindexedHash(words: string[]): string {
+  const sorted = Array.from(new Set(words.filter(w => typeof w === 'string' && w.length > 0))).sort()
+  return deterministicHash128(sorted.join('\0'))
+}
+
+function generateTxId(seq: number): string {
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().slice(0, 8)
+      : Math.random().toString(36).slice(2, 10)
+  return `tx_${seq}_${Date.now().toString(36)}_${rand}`
 }
 
 function collectSyncOpsFromRecord(record: Record<string, any>): SyncWordOp[] {
@@ -134,12 +162,13 @@ function collectSyncOpsFromRecord(record: Record<string, any>): SyncWordOp[] {
 
 /**
  * Packs newly emitted per-word ops FIRST (guaranteed never to be evicted by older ops)
- * followed by prior ops in emission-recency order across bounded 6KB shards.
+ * followed by prior committed ops (excluding words overwritten in this batch) across bounded 6KB shards.
  */
 function packSyncOpsIntoShards(
-  existingOps: SyncWordOp[],
+  existingCommittedOps: SyncWordOp[],
   newOps: SyncWordOp[],
-  batchTs?: number
+  overwrittenWords: Set<string>,
+  defaultTs: number
 ): SyncWordOp[][] {
   const dedupedNew = new Map<string, SyncWordOp>()
   for (const op of newOps) {
@@ -150,17 +179,16 @@ function packSyncOpsIntoShards(
     }
   }
 
-  // Prioritize ops whose exact timestamp differs from the shared batch timestamp
   const prioritizedNew = Array.from(dedupedNew.values()).sort((a, b) => {
-    const aHistorical = batchTs !== undefined && a.t !== batchTs ? 0 : 1
-    const bHistorical = batchTs !== undefined && b.t !== batchTs ? 0 : 1
+    const aHistorical = a.t !== defaultTs ? 0 : 1
+    const bHistorical = b.t !== defaultTs ? 0 : 1
     if (aHistorical !== bHistorical) return aHistorical - bHistorical
     return b.t - a.t
   })
 
   const remainingExisting: SyncWordOp[] = []
-  const seen = new Set<string>(dedupedNew.keys())
-  for (const op of existingOps) {
+  const seen = new Set<string>([...dedupedNew.keys(), ...overwrittenWords])
+  for (const op of existingCommittedOps) {
     if (!isValidSyncOp(op) || seen.has(op.w)) continue
     seen.add(op.w)
     remainingExisting.push(op)
@@ -193,14 +221,12 @@ function packSyncOpsIntoShards(
 
   for (const op of prioritizedNew) {
     if (!pushOp(op, maxShards)) {
-      throw new Error('Per-word sync operation metadata exceeded sync shard capacity.')
+      throw new Error('Per-word sync operation metadata exceeded single-batch shard capacity.')
     }
   }
 
-  const shardsAfterNew = shards.length + (current.length > 0 ? 1 : 0)
-  const historyLimit = Math.max(SYNC_OPS_HISTORY_SHARD_CAP, shardsAfterNew)
   for (const op of remainingExisting) {
-    if (!pushOp(op, Math.min(historyLimit, maxShards))) {
+    if (!pushOp(op, maxShards)) {
       break
     }
   }
@@ -454,16 +480,19 @@ function valueAsArray(value: string[] | string) {
 }
 
 export type KnownSyncPatchPlan = {
-  toSyncWrite: Record<string, any>
-  toSyncRemove: string[]
+  phase1Write: Record<string, any>
+  phase1Remove: string[]
+  phase2Commit: Record<string, any>
+  finalUnindexedWords: string[]
   hasChanges: boolean
 }
 
 /**
- * Computes the exact bit-level sync writes & removals (bitmaps, unindexed shards,
- * sharded per-word `known_sync_ops`, `known_sync_meta`, and `knwon_update_timestamp`)
- * without mutating storage, allowing callers such as atomic backup restore to snapshot
- * prior state and commit all sync keys in a single `chrome.storage.sync.set` call.
+ * Computes a two-phase sync patch plan for a single batch of known-word changes:
+ * - Phase 1 (`phase1Write` + `phase1Remove`): bitmaps, unindexed shards, and staged per-word
+ *   exception ops tagged with an uncommitted `txId` (ignored by receivers until Phase 2 commits).
+ * - Phase 2 (`phase2Commit`): `known_sync_commit` (with `txId`, `recentTx`, `defaultTs`,
+ *   `unindexedHash`) + `knwon_update_timestamp` (written ONLY after Phase 1 set+remove succeed).
  */
 export async function planKnownWordsSyncPatch(
   wordChanges: Record<string, 'known' | 'unknown'>,
@@ -494,8 +523,8 @@ export async function planKnownWordsSyncPatch(
     }
   }
 
-  const toSyncWrite: Record<string, any> = {}
-  const toSyncRemove: string[] = []
+  const phase1Write: Record<string, any> = {}
+  const phase1Remove: string[] = []
 
   if (bucketOps.size > 0) {
     const targetBuckets = Array.from(bucketOps.keys())
@@ -512,18 +541,20 @@ export async function planKnownWordsSyncPatch(
       }
       const nextBitmap = chars.join('')
       if (nextBitmap !== remoteBitmap) {
-        toSyncWrite[bucket] = nextBitmap
+        phase1Write[bucket] = nextBitmap
       }
     }
   }
 
+  const existingUnindexedRecord = (await chrome.storage.sync.get([
+    ...UNINDEXED_SHARD_KEYS,
+    StorageKey.unindexed_known
+  ])) as Record<string, any>
+  const existingUnindexedWords = collectUnindexedWordsFromRecord(existingUnindexedRecord)
+  let finalUnindexedWords = [...existingUnindexedWords].sort()
+
   if (unindexedOps.size > 0) {
-    const existingRecord = (await chrome.storage.sync.get([
-      ...UNINDEXED_SHARD_KEYS,
-      StorageKey.unindexed_known
-    ])) as Record<string, any>
-    const existingWords = collectUnindexedWordsFromRecord(existingRecord)
-    const nextSet = new Set(existingWords)
+    const nextSet = new Set(existingUnindexedWords)
     for (const [word, state] of unindexedOps.entries()) {
       if (state === 'known') {
         nextSet.add(word)
@@ -531,98 +562,147 @@ export async function planKnownWordsSyncPatch(
         nextSet.delete(word)
       }
     }
-
-    const nextShards = shardUnindexedWords(Array.from(nextSet))
+    finalUnindexedWords = Array.from(nextSet).sort()
+    const nextShards = shardUnindexedWords(finalUnindexedWords)
     for (let i = 0; i < MAX_UNINDEXED_SHARDS; i++) {
       const key = `${UNINDEXED_SHARD_PREFIX}${i}`
-      const prevShard = existingRecord[key]
+      const prevShard = existingUnindexedRecord[key]
       const nextShard = nextShards[i]
       if (nextShard) {
         if (JSON.stringify(prevShard) !== JSON.stringify(nextShard)) {
-          toSyncWrite[key] = nextShard
+          phase1Write[key] = nextShard
         }
       } else if (prevShard !== undefined) {
-        toSyncRemove.push(key)
+        phase1Remove.push(key)
       }
     }
-    if (existingRecord[StorageKey.unindexed_known] !== undefined) {
-      toSyncRemove.push(StorageKey.unindexed_known)
+    if (existingUnindexedRecord[StorageKey.unindexed_known] !== undefined) {
+      phase1Remove.push(StorageKey.unindexed_known)
     }
   }
 
-  const hasWrites = Object.keys(toSyncWrite).length > 0
-  const hasRemovals = toSyncRemove.length > 0
+  const hasWrites = Object.keys(phase1Write).length > 0
+  const hasRemovals = phase1Remove.length > 0
   if (!hasWrites && !hasRemovals) {
-    return { toSyncWrite: {}, toSyncRemove: [], hasChanges: false }
+    return { phase1Write: {}, phase1Remove: [], phase2Commit: {}, finalUnindexedWords, hasChanges: false }
   }
 
-  // Propagate per-word timestamps & source via sharded `known_sync_ops` so current-batch ops
-  // are never evicted by older entries and receiving Chrome devices never rely on shared timestamps.
   const opsRecord = (await chrome.storage.sync.get([
     ...SYNC_OPS_SHARD_KEYS,
-    StorageKey.known_sync_meta,
+    StorageKey.known_sync_commit,
     StorageKey.knwon_update_timestamp
   ])) as Record<string, any>
 
-  const existingOps = collectSyncOpsFromRecord(opsRecord)
-  const newOps: SyncWordOp[] = []
-  for (const { word, state } of normalizedChangeEntries) {
-    const wordTs = options.wordTimestamps?.[word] ?? updateTime
-    if (wordTs !== undefined && Number.isFinite(wordTs)) {
-      newOps.push({
-        w: word,
-        s: state === 'known' ? 'k' : 'u',
-        t: wordTs,
-        ...(options.isProjection ? { p: 1 } : {})
-      })
-    }
-  }
+  const prevCommit = isValidSyncCommit(opsRecord[StorageKey.known_sync_commit])
+    ? opsRecord[StorageKey.known_sync_commit]
+    : undefined
+  const prevCommittedTxSet = new Set<string>(
+    prevCommit ? [prevCommit.txId, ...(Array.isArray(prevCommit.recentTx) ? prevCommit.recentTx : [])] : []
+  )
+  // Drop any stale uncommitted ops left over from a previously aborted Phase 1
+  const existingCommittedOps = collectSyncOpsFromRecord(opsRecord).filter(
+    op => !op.tx || prevCommittedTxSet.has(op.tx)
+  )
 
-  const currentTs = typeof opsRecord[StorageKey.knwon_update_timestamp] === 'number'
-    ? opsRecord[StorageKey.knwon_update_timestamp]
-    : 0
-  const nextTs =
-    updateTime !== undefined && Number.isFinite(updateTime)
+  const nextSeq = (prevCommit?.seq ?? 0) + 1
+  const txId = generateTxId(nextSeq)
+  const currentTs =
+    typeof opsRecord[StorageKey.knwon_update_timestamp] === 'number'
+      ? opsRecord[StorageKey.knwon_update_timestamp]
+      : 0
+
+  // Resolve timestamps for each entry and determine batch defaultTs
+  const resolvedEntries = normalizedChangeEntries.map(({ word, state }) => ({
+    word,
+    state,
+    ts: options.wordTimestamps?.[word] ?? updateTime
+  }))
+  const definedTimestamps = resolvedEntries
+    .map(e => e.ts)
+    .filter((t): t is number => typeof t === 'number' && Number.isFinite(t))
+  const uniqueTimestamps = new Set(definedTimestamps)
+  const defaultTs =
+    uniqueTimestamps.size === 1
+      ? definedTimestamps[0]
+      : typeof updateTime === 'number' && Number.isFinite(updateTime)
+        ? updateTime
+        : definedTimestamps.length > 0
+          ? Math.max(...definedTimestamps)
+          : currentTs
+
+  const nextGlobalTs =
+    typeof updateTime === 'number' && Number.isFinite(updateTime)
       ? !options.isProjection || updateTime > currentTs
         ? updateTime
         : currentTs
       : currentTs
 
-  if (newOps.length > 0) {
-    const packedShards = packSyncOpsIntoShards(existingOps, newOps, nextTs)
-    for (let i = 0; i < SYNC_OPS_SHARD_KEYS.length; i++) {
-      const key = SYNC_OPS_SHARD_KEYS[i]
-      const nextShard = packedShards[i]
-      const prevShard = opsRecord[key]
-      if (nextShard && nextShard.length > 0) {
-        if (JSON.stringify(prevShard) !== JSON.stringify(nextShard)) {
-          toSyncWrite[key] = nextShard
-        }
-      } else if (prevShard !== undefined) {
-        toSyncRemove.push(key)
+  // Emit explicit per-word ops for all words in small batches (<= 100 words, enabling offline multi-batch catch-up)
+  // AND for any word whose timestamp differs from defaultTs (or from nextGlobalTs).
+  // For large uniform batches (e.g. 1,500-word restore or set_all_known sharing defaultTs === nextGlobalTs),
+  // 0 per-word ops are needed because `commit.defaultTs` authoritatively covers every flipped word!
+  const overwrittenWords = new Set<string>(resolvedEntries.map(e => e.word))
+  const emitAllExplicit = resolvedEntries.length <= CHUNK_MAX_EXCEPTION_OPS
+  const newOps: SyncWordOp[] = []
+  for (const { word, state, ts } of resolvedEntries) {
+    if (ts === undefined || !Number.isFinite(ts)) continue
+    if (emitAllExplicit || ts !== defaultTs || ts !== nextGlobalTs) {
+      newOps.push({
+        w: word,
+        s: state === 'known' ? 'k' : 'u',
+        t: ts,
+        tx: txId,
+        ...(options.isProjection ? { p: 1 } : {})
+      })
+    }
+  }
+
+  const packedShards = packSyncOpsIntoShards(existingCommittedOps, newOps, overwrittenWords, defaultTs)
+  for (let i = 0; i < SYNC_OPS_SHARD_KEYS.length; i++) {
+    const key = SYNC_OPS_SHARD_KEYS[i]
+    const nextShard = packedShards[i]
+    const prevShard = opsRecord[key]
+    if (nextShard && nextShard.length > 0) {
+      if (JSON.stringify(prevShard) !== JSON.stringify(nextShard)) {
+        phase1Write[key] = nextShard
       }
+    } else if (prevShard !== undefined) {
+      phase1Remove.push(key)
     }
-    const prevMeta = opsRecord[StorageKey.known_sync_meta] as SyncOpsMeta | undefined
-    toSyncWrite[StorageKey.known_sync_meta] = {
-      v: 2,
-      seq: (typeof prevMeta?.seq === 'number' ? prevMeta.seq : 0) + 1,
-      ts: nextTs
-    } satisfies SyncOpsMeta
   }
 
-  if (updateTime !== undefined && Number.isFinite(updateTime)) {
+  const recentTx = [
+    txId,
+    ...(prevCommit ? [prevCommit.txId, ...(Array.isArray(prevCommit.recentTx) ? prevCommit.recentTx : [])] : [])
+  ]
+  const dedupedRecentTx = Array.from(new Set(recentTx)).slice(0, MAX_RECENT_COMMITTED_TX)
+
+  const commitRecord: SyncCommitRecord = {
+    v: 2,
+    txId,
+    recentTx: dedupedRecentTx,
+    ts: nextGlobalTs,
+    defaultTs,
+    unindexedHash: computeUnindexedHash(finalUnindexedWords),
+    seq: nextSeq
+  }
+
+  const phase2Commit: Record<string, any> = {
+    [StorageKey.known_sync_commit]: commitRecord
+  }
+  if (typeof updateTime === 'number' && Number.isFinite(updateTime)) {
     if (!options.isProjection || updateTime > currentTs) {
-      toSyncWrite[StorageKey.knwon_update_timestamp] = updateTime
+      phase2Commit[StorageKey.knwon_update_timestamp] = updateTime
     }
   }
 
-  return { toSyncWrite, toSyncRemove, hasChanges: true }
+  return { phase1Write, phase1Remove, phase2Commit, finalUnindexedWords, hasChanges: true }
 }
 
 /**
- * Surgical bit-level patcher: ONLY flips bits for words explicitly present in `wordChanges`.
- * Unrelated words sharing the same 400-bit bucket are preserved untouched from latest remote sync.
- * Unindexed words are stored across size-bounded `_u_*` shards to respect Chrome Sync's 8KB item quota.
+ * Surgical bit-level patcher with two-phase commit (`phase1Write` + `phase1Remove`, then
+ * `phase2Commit` carrying `known_sync_commit`) and automatic chunking for arbitrarily large
+ * batches with distinct per-word timestamps (e.g. 1,500+ words in a cloud merge or restore).
  */
 export async function patchKnownWordsInSync(
   wordChanges: Record<string, 'known' | 'unknown'>,
@@ -630,25 +710,52 @@ export async function patchKnownWordsInSync(
   updateTime?: number,
   options: { isProjection?: boolean; wordTimestamps?: Record<string, number> } = {}
 ): Promise<boolean> {
-  const { toSyncWrite, toSyncRemove, hasChanges } = await planKnownWordsSyncPatch(
-    wordChanges,
-    dict,
-    updateTime,
-    options
-  )
-  if (!hasChanges) return false
+  const entries = Object.entries(wordChanges)
+  if (entries.length === 0) return false
 
-  if (options.isProjection) {
-    recordProjectionWrites(toSyncWrite, toSyncRemove)
+  // Determine whether distinct timestamps require chunking so exception ops stay bounded per batch
+  const distinctTimestamps = new Set<number>()
+  for (const [rawWord] of entries) {
+    const origin = dict[rawWord]?.o ?? rawWord
+    const ts = options.wordTimestamps?.[origin] ?? updateTime
+    if (typeof ts === 'number' && Number.isFinite(ts)) distinctTimestamps.add(ts)
   }
 
-  if (Object.keys(toSyncWrite).length > 0) {
-    await chrome.storage.sync.set(toSyncWrite)
+  const needsChunking =
+    entries.length > CHUNK_MAX_EXCEPTION_OPS &&
+    (distinctTimestamps.size > 1 || (distinctTimestamps.size === 1 && updateTime !== undefined && !distinctTimestamps.has(updateTime)))
+
+  const chunks: Array<Record<string, 'known' | 'unknown'>> = []
+  if (needsChunking) {
+    for (let i = 0; i < entries.length; i += CHUNK_MAX_EXCEPTION_OPS) {
+      chunks.push(Object.fromEntries(entries.slice(i, i + CHUNK_MAX_EXCEPTION_OPS)))
+    }
+  } else {
+    chunks.push(wordChanges)
   }
-  if (toSyncRemove.length > 0) {
-    await chrome.storage.sync.remove(toSyncRemove)
+
+  let anyChanged = false
+  for (const chunk of chunks) {
+    const plan = await planKnownWordsSyncPatch(chunk, dict, updateTime, options)
+    if (!plan.hasChanges) continue
+    anyChanged = true
+
+    if (options.isProjection) {
+      recordProjectionWrites(plan.phase1Write, plan.phase1Remove)
+      recordProjectionWrites(plan.phase2Commit)
+    }
+
+    if (Object.keys(plan.phase1Write).length > 0) {
+      await chrome.storage.sync.set(plan.phase1Write)
+    }
+    if (plan.phase1Remove.length > 0) {
+      await chrome.storage.sync.remove(plan.phase1Remove)
+    }
+    await chrome.storage.sync.set(plan.phase2Commit)
+    await chrome.storage.local.set({ [StorageKey.last_committed_unindexed]: plan.finalUnindexedWords })
   }
-  return true
+
+  return anyChanged
 }
 
 export async function syncUpKnowns(
@@ -676,11 +783,17 @@ export async function recordKnownMutations(
   state: 'known' | 'unknown',
   timestamp: number = Date.now()
 ): Promise<WordMutationLog> {
-  const locals = await chrome.storage.local.get([StorageKey.known_mutations, StorageKey.inferred_known_mutations])
+  const locals = await chrome.storage.local.get([
+    StorageKey.known_mutations,
+    StorageKey.inferred_known_mutations,
+    StorageKey.pending_sync_flips
+  ])
   const existing = (locals[StorageKey.known_mutations] as WordMutationLog | undefined) ?? {}
   const inferred = { ...((locals[StorageKey.inferred_known_mutations] as InferredMutationMap | undefined) ?? {}) }
+  const pending = { ...((locals[StorageKey.pending_sync_flips] as PendingSyncFlipMap | undefined) ?? {}) }
   const updated: WordMutationLog = { ...existing }
   let inferredChanged = false
+  let pendingChanged = false
   for (const word of words) {
     if (!word) continue
     const prev = updated[word]
@@ -691,11 +804,17 @@ export async function recordKnownMutations(
       delete inferred[word]
       inferredChanged = true
     }
-    pendingSyncFlips.delete(word)
+    if (word in pending) {
+      delete pending[word]
+      pendingChanged = true
+    }
   }
   const toLocalSet: Record<string, any> = { [StorageKey.known_mutations]: updated }
   if (inferredChanged) {
     toLocalSet[StorageKey.inferred_known_mutations] = inferred
+  }
+  if (pendingChanged) {
+    toLocalSet[StorageKey.pending_sync_flips] = pending
   }
   await chrome.storage.local.set(toLocalSet)
   return updated
@@ -705,11 +824,17 @@ export async function recordKnownMutations(
  * Reconciles Chrome Sync bitmap/unindexed diffs coming from ANOTHER Chrome profile into
  * local `known_mutations`.
  * - Local projection writebacks are recognized via `expectedProjectionSignatures` and ignored.
- * - Unindexed shard diffs compare exact pre-event and post-event full sets across ALL shards
- *   so shard reshuffles never generate false additions or deletions.
- * - Modern clients defer unmatched bitmap/unindexed flips until paired `known_sync_ops` arrives;
- *   legacy/bootstrap inferred timestamps are tracked in `inferred_known_mutations` so late-arriving
- *   exact per-word ops always correct an inferred global timestamp down to the true historical time.
+ * - Uncommitted staged ops (`op.tx` absent from `known_sync_commit.recentTx`) are strictly ignored,
+ *   so failed restores or aborted Phase 1 writes never pollute receiving devices.
+ * - Unindexed shards (`_u_*`, `unindexed_known`) are ONLY diffed against `last_committed_unindexed`
+ *   when the complete unindexed set matches `known_sync_commit.unindexedHash`, preventing torn shard
+ *   moves (in any event arrival order) from generating false additions or deletions.
+ * - Mixed-version compatibility: if `knwon_update_timestamp` advances strictly past `known_sync_commit.ts`
+ *   without a matching commit update, legacy v1.2.4 bitmap edits are applied immediately with inferred
+ *   provenance (so they are never starved or resurrected by cloud merge, yet can still be corrected if
+ *   a split modern commit arrives immediately afterward).
+ * - Modern Phase 1 bitmap flips arriving before Phase 2 are persisted in `local.pending_sync_flips`
+ *   and resolved atomically when `known_sync_commit` arrives.
  */
 export async function reconcileSyncKnownChanges(
   changes: { [key: string]: chrome.storage.StorageChange },
@@ -723,8 +848,19 @@ export async function reconcileSyncKnownChanges(
       if (!matched) hasRemoteSyncOpsChange = true
     }
   }
-  if (changes[StorageKey.known_sync_meta]) {
-    consumeMatchingProjectionWrite(StorageKey.known_sync_meta, changes[StorageKey.known_sync_meta].newValue)
+  let hasRemoteCommitChange = false
+  if (changes[StorageKey.known_sync_commit]) {
+    const matched = consumeMatchingProjectionWrite(
+      StorageKey.known_sync_commit,
+      changes[StorageKey.known_sync_commit].newValue
+    )
+    if (!matched) hasRemoteCommitChange = true
+  }
+  if (changes[StorageKey.knwon_update_timestamp]) {
+    consumeMatchingProjectionWrite(
+      StorageKey.knwon_update_timestamp,
+      changes[StorageKey.knwon_update_timestamp].newValue
+    )
   }
 
   const bucketEntries = Object.entries(changes).filter(([key, change]) => {
@@ -736,57 +872,92 @@ export async function reconcileSyncKnownChanges(
     return !consumeMatchingProjectionWrite(key, change.newValue)
   })
 
-  if (bucketEntries.length === 0 && unindexedEntries.length === 0 && !hasRemoteSyncOpsChange) {
+  if (
+    bucketEntries.length === 0 &&
+    unindexedEntries.length === 0 &&
+    !hasRemoteSyncOpsChange &&
+    !hasRemoteCommitChange
+  ) {
     return null
   }
 
   const liveSyncMetaAndOps = (await chrome.storage.sync.get([
     ...SYNC_OPS_SHARD_KEYS,
-    StorageKey.known_sync_meta,
+    StorageKey.known_sync_commit,
     StorageKey.knwon_update_timestamp
   ])) as Record<string, any>
 
   const effectiveOpsRecord: Record<string, any> = {}
-  let hasAnySyncOpsArray = false
   for (const key of SYNC_OPS_SHARD_KEYS) {
-    const val = key in changes ? changes[key].newValue : liveSyncMetaAndOps[key]
-    effectiveOpsRecord[key] = val
-    if (Array.isArray(val)) hasAnySyncOpsArray = true
+    effectiveOpsRecord[key] = key in changes ? changes[key].newValue : liveSyncMetaAndOps[key]
   }
 
-  const effectiveMeta = (
-    StorageKey.known_sync_meta in changes
-      ? changes[StorageKey.known_sync_meta].newValue
-      : liveSyncMetaAndOps[StorageKey.known_sync_meta]
-  ) as SyncOpsMeta | undefined
-  const isModernSync = Boolean((effectiveMeta && typeof effectiveMeta.v === 'number' && effectiveMeta.v >= 2) || hasAnySyncOpsArray)
+  const rawCommit =
+    StorageKey.known_sync_commit in changes
+      ? changes[StorageKey.known_sync_commit].newValue
+      : liveSyncMetaAndOps[StorageKey.known_sync_commit]
+  const effectiveCommit = isValidSyncCommit(rawCommit) ? rawCommit : undefined
 
-  const opByWord = new Map<string, SyncWordOp>()
-  for (const op of collectSyncOpsFromRecord(effectiveOpsRecord)) {
-    const prev = opByWord.get(op.w)
+  const committedTxSet = new Set<string>(
+    effectiveCommit
+      ? [effectiveCommit.txId, ...(Array.isArray(effectiveCommit.recentTx) ? effectiveCommit.recentTx : [])]
+      : []
+  )
+
+  const allLiveOps = collectSyncOpsFromRecord(effectiveOpsRecord)
+  let hasUncommittedStagedOps = false
+  const committedOpByWord = new Map<string, SyncWordOp>()
+  for (const op of allLiveOps) {
+    if (op.tx && !committedTxSet.has(op.tx)) {
+      hasUncommittedStagedOps = true
+      continue
+    }
+    if (!op.tx && !effectiveCommit && !Array.isArray(effectiveOpsRecord[StorageKey.known_sync_ops])) {
+      continue
+    }
+    const prev = committedOpByWord.get(op.w)
     if (!prev || op.t > prev.t || (op.t === prev.t && op.s === 'u')) {
-      opByWord.set(op.w, op)
+      committedOpByWord.set(op.w, op)
     }
   }
 
-  const fallbackSyncTs =
+  const liveGlobalTs =
     typeof changes[StorageKey.knwon_update_timestamp]?.newValue === 'number'
       ? changes[StorageKey.knwon_update_timestamp].newValue
       : typeof liveSyncMetaAndOps[StorageKey.knwon_update_timestamp] === 'number'
         ? liveSyncMetaAndOps[StorageKey.knwon_update_timestamp]
         : fallbackTimestamp
 
+  // Distinguish legacy v1.2.4 writes (global timestamp jumped past commit.ts without updating commit)
+  // from in-flight modern Phase 1 writes (global timestamp stayed <= commit.ts while commit has not updated yet)
+  const commitTs = effectiveCommit?.ts ?? 0
+  const globalAdvancedBeyondCommit =
+    typeof liveGlobalTs === 'number' &&
+    liveGlobalTs > commitTs &&
+    !(hasRemoteCommitChange && effectiveCommit && effectiveCommit.ts >= liveGlobalTs)
+
   const localRecord = await chrome.storage.local.get([
     StorageKey.known_mutations,
-    StorageKey.inferred_known_mutations
+    StorageKey.inferred_known_mutations,
+    StorageKey.pending_sync_flips,
+    StorageKey.last_committed_unindexed
   ])
   const existing = (localRecord[StorageKey.known_mutations] as WordMutationLog | undefined) ?? {}
   const inferred: InferredMutationMap = {
     ...((localRecord[StorageKey.inferred_known_mutations] as InferredMutationMap | undefined) ?? {})
   }
+  const pending: PendingSyncFlipMap = {
+    ...((localRecord[StorageKey.pending_sync_flips] as PendingSyncFlipMap | undefined) ?? {})
+  }
+  let lastCommittedUnindexed: string[] | undefined = Array.isArray(localRecord[StorageKey.last_committed_unindexed])
+    ? [...localRecord[StorageKey.last_committed_unindexed]]
+    : undefined
+
   const updated: WordMutationLog = { ...existing }
   let mutated = false
   let inferredMutated = false
+  let pendingMutated = false
+  let lastCommittedUnindexedMutated = false
 
   const isInferredCurrent = (word: string): InferredMutationEntry | undefined => {
     const inf = inferred[word]
@@ -800,8 +971,6 @@ export async function reconcileSyncKnownChanges(
   const applyExactOp = (word: string, state: 'known' | 'unknown', exactTs: number) => {
     const inf = isInferredCurrent(word)
     if (inf) {
-      // Exact metadata arrived after an earlier bootstrap inferred write:
-      // compare the exact op against the true pre-inference state (if any) instead of the forged timestamp.
       const baseline = inf.prev
       if (
         !baseline ||
@@ -813,64 +982,85 @@ export async function reconcileSyncKnownChanges(
         updated[word] = baseline
       }
       delete inferred[word]
-      pendingSyncFlips.delete(word)
       mutated = true
       inferredMutated = true
-      return
+    } else {
+      const prev = updated[word]
+      if (
+        !prev ||
+        exactTs > prev.timestamp ||
+        (exactTs === prev.timestamp && state === 'unknown' && prev.state !== 'unknown')
+      ) {
+        updated[word] = { state, timestamp: exactTs }
+        mutated = true
+      }
+      if (word in inferred) {
+        delete inferred[word]
+        inferredMutated = true
+      }
     }
-
-    const prev = updated[word]
-    if (
-      !prev ||
-      exactTs > prev.timestamp ||
-      (exactTs === prev.timestamp && state === 'unknown' && prev.state !== 'unknown')
-    ) {
-      updated[word] = { state, timestamp: exactTs }
-      mutated = true
+    if (word in pending) {
+      delete pending[word]
+      pendingMutated = true
     }
-    if (word in inferred) {
-      delete inferred[word]
-      inferredMutated = true
-    }
-    pendingSyncFlips.delete(word)
   }
 
-  const applyFlip = (word: string, state: 'known' | 'unknown') => {
-    const exactOp = opByWord.get(word)
-    if (exactOp && exactOp.s === (state === 'known' ? 'k' : 'u')) {
-      applyExactOp(word, state, exactOp.t)
-      return
-    }
-
-    if (isModernSync) {
-      // Modern client profile: defer unmatched flips until paired per-word metadata arrives.
-      // If a reverse flip cancels a pending flip (e.g. split shard move), clear the pending entry.
-      const existingPending = pendingSyncFlips.get(word)
-      if (existingPending && existingPending.state !== state) {
-        pendingSyncFlips.delete(word)
-      } else {
-        pendingSyncFlips.set(word, { state, fallbackTs: fallbackSyncTs })
-      }
-      return
-    }
-
-    // Legacy client (or bootstrap Event 1 before modern metadata arrives): record with inferred provenance
+  const applyInferredFlip = (word: string, state: 'known' | 'unknown', ts: number) => {
     const prev = updated[word]
     if (
       !prev ||
-      fallbackSyncTs > prev.timestamp ||
-      (fallbackSyncTs === prev.timestamp && state === 'unknown' && prev.state !== 'unknown')
+      ts > prev.timestamp ||
+      (ts === prev.timestamp && state === 'unknown' && prev.state !== 'unknown')
     ) {
       const priorNonInferred = isInferredCurrent(word)?.prev ?? (prev ? { ...prev } : undefined)
-      updated[word] = { state, timestamp: fallbackSyncTs }
+      updated[word] = { state, timestamp: ts }
       inferred[word] = {
         state,
-        timestamp: fallbackSyncTs,
+        timestamp: ts,
         ...(priorNonInferred ? { prev: priorNonInferred } : {})
       }
       mutated = true
       inferredMutated = true
     }
+    if (word in pending) {
+      delete pending[word]
+      pendingMutated = true
+    }
+  }
+
+  const applyBitmapFlip = (word: string, state: 'known' | 'unknown') => {
+    const exactOp = committedOpByWord.get(word)
+    const exactMatchesState = Boolean(exactOp && exactOp.s === (state === 'known' ? 'k' : 'u'))
+
+    // Case 1: Committed modern batch arrived together with (or already matches) this bitmap flip
+    if (hasRemoteCommitChange && effectiveCommit && !globalAdvancedBeyondCommit) {
+      const ts = exactMatchesState ? exactOp!.t : effectiveCommit.defaultTs
+      applyExactOp(word, state, ts)
+      return
+    }
+
+    // Case 2: Global timestamp advanced strictly past known_sync_commit.ts without commit updating
+    // -> Legacy v1.2.4 client edit (or split Phase 2 before commit key arrived). Apply immediately with inferred provenance.
+    if (globalAdvancedBeyondCommit) {
+      applyInferredFlip(word, state, liveGlobalTs)
+      return
+    }
+
+    // Case 3: Modern profile in-flight Phase 1 (bitmap arrived before Phase 2 commit, or failed restore before rollback)
+    if (effectiveCommit || hasUncommittedStagedOps) {
+      const existingPending = pending[word]
+      if (existingPending && existingPending.state !== state) {
+        // Opposite flip (e.g. failed Phase 1 rolled back) cancels pending flip cleanly
+        delete pending[word]
+      } else {
+        pending[word] = { state, seenAt: Date.now() }
+      }
+      pendingMutated = true
+      return
+    }
+
+    // Case 4: Pure legacy profile with no known_sync_commit & no staged ops
+    applyInferredFlip(word, state, liveGlobalTs)
   }
 
   if (bucketEntries.length > 0) {
@@ -892,17 +1082,17 @@ export async function reconcileSyncKnownChanges(
           if (oldBits[i] === newBits[i]) continue
           const word = indexedWords[i + bucketIndex * BUCKET_SIZE]
           if (!word) continue
-          applyFlip(word, newBits[i] === '1' ? 'known' : 'unknown')
+          applyBitmapFlip(word, newBits[i] === '1' ? 'known' : 'unknown')
         }
       }
     }
   }
 
-  if (unindexedEntries.length > 0) {
-    // Reconstruct the exact pre-event and post-event full sets across ALL unindexed shards +
-    // legacy single key so moving a word between shards never produces false additions or deletions.
+  // Unindexed words (`_u_*`, `unindexed_known`) are ONLY written by modern clients that publish
+  // `known_sync_commit.unindexedHash`. Never apply torn intermediate shard states!
+  if (unindexedEntries.length > 0 || (hasRemoteCommitChange && effectiveCommit)) {
     const allUnindexedKeys = [...UNINDEXED_SHARD_KEYS, StorageKey.unindexed_known]
-    const liveRecord = (await chrome.storage.sync.get(allUnindexedKeys)) as Record<string, any>
+    const liveUnindexedRecord = (await chrome.storage.sync.get(allUnindexedKeys)) as Record<string, any>
 
     const prevFullSet = new Set<string>()
     const nextFullSet = new Set<string>()
@@ -918,35 +1108,82 @@ export async function reconcileSyncKnownChanges(
         addArray(prevFullSet, changes[key].oldValue)
         addArray(nextFullSet, changes[key].newValue)
       } else {
-        addArray(prevFullSet, liveRecord[key])
-        addArray(nextFullSet, liveRecord[key])
+        addArray(prevFullSet, liveUnindexedRecord[key])
+        addArray(nextFullSet, liveUnindexedRecord[key])
       }
     }
 
-    for (const w of nextFullSet) {
-      if (!prevFullSet.has(w)) {
-        applyFlip(w, 'known')
-      }
+    // Lazily seed baseline before the first torn event modifies unindexed keys
+    if (lastCommittedUnindexed === undefined && unindexedEntries.length > 0) {
+      lastCommittedUnindexed = Array.from(prevFullSet).sort()
+      lastCommittedUnindexedMutated = true
     }
-    for (const w of prevFullSet) {
-      if (!nextFullSet.has(w)) {
-        applyFlip(w, 'unknown')
+
+    const liveUnindexedWords = Array.from(nextFullSet).sort()
+    const liveUnindexedHash = computeUnindexedHash(liveUnindexedWords)
+
+    if (effectiveCommit && effectiveCommit.unindexedHash === liveUnindexedHash) {
+      const baselineSet = new Set(lastCommittedUnindexed ?? Array.from(prevFullSet))
+      for (const w of liveUnindexedWords) {
+        if (!baselineSet.has(w)) {
+          const exactOp = committedOpByWord.get(w)
+          const ts = exactOp && exactOp.s === 'k' ? exactOp.t : effectiveCommit.defaultTs
+          applyExactOp(w, 'known', ts)
+        }
+      }
+      for (const w of baselineSet) {
+        if (!nextFullSet.has(w)) {
+          const exactOp = committedOpByWord.get(w)
+          const ts = exactOp && exactOp.s === 'u' ? exactOp.t : effectiveCommit.defaultTs
+          applyExactOp(w, 'unknown', ts)
+        }
+      }
+      if (JSON.stringify(lastCommittedUnindexed) !== JSON.stringify(liveUnindexedWords)) {
+        lastCommittedUnindexed = liveUnindexedWords
+        lastCommittedUnindexedMutated = true
       }
     }
   }
 
-  // Absorb exact per-word ops from known_sync_ops (resolving deferred flips and correcting inferred timestamps)
-  if (hasRemoteSyncOpsChange || pendingSyncFlips.size > 0) {
-    for (const op of opByWord.values()) {
+  // When a Phase 2 commit arrives, resolve all pending Phase 1 flips & apply all committed ops
+  if (hasRemoteCommitChange && effectiveCommit) {
+    for (const [word, entry] of Object.entries({ ...pending })) {
+      const exactOp = committedOpByWord.get(word)
+      const ts =
+        exactOp && exactOp.s === (entry.state === 'known' ? 'k' : 'u') ? exactOp.t : effectiveCommit.defaultTs
+      applyExactOp(word, entry.state, ts)
+    }
+    for (const op of committedOpByWord.values()) {
+      const state: 'known' | 'unknown' = op.s === 'k' ? 'known' : 'unknown'
+      applyExactOp(op.w, state, op.t)
+    }
+    // Also correct any bootstrap inferred entries stamped with this commit's global ts
+    for (const [word, inf] of Object.entries({ ...inferred })) {
+      if (inf.timestamp === effectiveCommit.ts && !committedOpByWord.has(word)) {
+        applyExactOp(word, inf.state, effectiveCommit.defaultTs)
+      }
+    }
+  } else if (hasRemoteSyncOpsChange && effectiveCommit) {
+    // Only absorb ops whose txId is ALREADY committed in effectiveCommit.recentTx
+    for (const op of committedOpByWord.values()) {
+      const state: 'known' | 'unknown' = op.s === 'k' ? 'known' : 'unknown'
+      applyExactOp(op.w, state, op.t)
+    }
+  } else if (hasRemoteSyncOpsChange && !effectiveCommit) {
+    // Legacy/v1 test compatibility when ops array arrived without txId
+    for (const op of committedOpByWord.values()) {
+      if (op.tx) continue
       const state: 'known' | 'unknown' = op.s === 'k' ? 'known' : 'unknown'
       applyExactOp(op.w, state, op.t)
     }
   }
 
-  if (mutated || inferredMutated) {
+  if (mutated || inferredMutated || pendingMutated || lastCommittedUnindexedMutated) {
     const toLocalSet: Record<string, any> = {}
     if (mutated) toLocalSet[StorageKey.known_mutations] = updated
     if (inferredMutated) toLocalSet[StorageKey.inferred_known_mutations] = inferred
+    if (pendingMutated) toLocalSet[StorageKey.pending_sync_flips] = pending
+    if (lastCommittedUnindexedMutated) toLocalSet[StorageKey.last_committed_unindexed] = lastCommittedUnindexed
     await chrome.storage.local.set(toLocalSet)
   }
   return updated
@@ -1005,15 +1242,29 @@ export async function mergeKnowns(
   gDriveUpdateTime: number = 0,
   remoteMutations?: WordMutationLog
 ) {
-  const KnownSynced = await getAllKnownSync()
+  const dict = (await getLocalValue(StorageKey.dict)) as WordInfoMap | undefined
+  // Resolve any persisted pending Phase 1 flips if Phase 2 commit has already landed in chrome.storage.sync
+  const pendingBefore = ((await getLocalValue(StorageKey.pending_sync_flips)) as PendingSyncFlipMap | undefined) ?? {}
+  if (Object.keys(pendingBefore).length > 0) {
+    const liveCommit = await getSyncValue(StorageKey.known_sync_commit)
+    if (isValidSyncCommit(liveCommit)) {
+      await reconcileSyncKnownChanges(
+        { [StorageKey.known_sync_commit]: { oldValue: undefined, newValue: liveCommit } },
+        dict
+      )
+    }
+  }
+
+  const KnownSynced = await getAllKnownSync(dict)
   const syncUpdateTime = (await getSyncValue(StorageKey.knwon_update_timestamp)) ?? 0
   const localMutations = ((await getLocalValue(StorageKey.known_mutations)) as WordMutationLog | undefined) ?? {}
+  const remainingPending =
+    ((await getLocalValue(StorageKey.pending_sync_flips)) as PendingSyncFlipMap | undefined) ?? {}
 
   if (!gDriveKnowns && !remoteMutations) {
     return [KnownSynced, syncUpdateTime, localMutations] as const
   }
 
-  const dict = (await getLocalValue(StorageKey.dict)) as WordInfoMap | undefined
   const { known: mergedOriginKnowns, mutations: mergedMutations } = mergeKnownMaps(
     KnownSynced,
     gDriveKnowns,
@@ -1022,6 +1273,21 @@ export async function mergeKnowns(
     dict
   )
 
+  // Preserve any words still mid-flight in `pending_sync_flips` so cloud merge cannot overwrite
+  // an unsettled cross-device change before its Phase 2 commit lands.
+  for (const [pendingWord, pendingEntry] of Object.entries(remainingPending)) {
+    if (pendingEntry.state === 'known') {
+      mergedOriginKnowns[pendingWord] = 'o'
+    } else {
+      delete mergedOriginKnowns[pendingWord]
+    }
+    if (pendingWord in localMutations) {
+      mergedMutations[pendingWord] = localMutations[pendingWord]
+    } else {
+      delete mergedMutations[pendingWord]
+    }
+  }
+
   if (JSON.stringify(mergedMutations) !== JSON.stringify(localMutations)) {
     await chrome.storage.local.set({ [StorageKey.known_mutations]: mergedMutations })
   }
@@ -1029,6 +1295,7 @@ export async function mergeKnowns(
   const diffWords: string[] = []
   const allWords = new Set([...Object.keys(KnownSynced), ...Object.keys(mergedOriginKnowns)])
   for (const word of allWords) {
+    if (word in remainingPending) continue
     if (word in KnownSynced !== word in mergedOriginKnowns) {
       diffWords.push(word)
     }

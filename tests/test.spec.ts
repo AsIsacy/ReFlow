@@ -74,7 +74,7 @@ test.describe('Test extension', () => {
     await expect.poll(async () => {
       return page.evaluate(async () => {
         const { settings_v2, settings } = await chrome.storage.sync.get(['settings_v2', 'settings'])
-        const active = settings_v2 ?? settings
+        const active = settings_v2?.data ?? settings_v2 ?? settings
         return [active?.markStyle, active?.showCnTrans]
       })
     }).toEqual(['background', false])
@@ -174,9 +174,9 @@ test.describe('Test extension', () => {
 
     await background.evaluate(async () => {
       const result = await chrome.storage.sync.get(['settings_v2', 'settings'])
-      const current = result.settings_v2 ?? result.settings ?? {}
+      const current = result.settings_v2?.data ?? result.settings_v2 ?? result.settings ?? {}
       await chrome.storage.sync.set({
-        settings_v2: { ...current, showCnTrans: true }
+        settings_v2: { data: { ...current, showCnTrans: true }, updatedAt: Date.now() }
       })
     })
 
@@ -296,15 +296,16 @@ test.describe('Test extension', () => {
         return page.evaluate(async () => {
           const local = await chrome.storage.local.get(['openai_api_key', 'openai_api_proxy'])
           const sync = await chrome.storage.sync.get(['settings_v2', 'settings'])
+          const v2Data = sync.settings_v2?.data ?? sync.settings_v2
           return {
             localKey: local.openai_api_key ?? '',
             localProxy: local.openai_api_proxy ?? '',
             hasSyncKeyField: Boolean(
-              (sync.settings_v2?.openai && 'apiKey' in sync.settings_v2.openai) ||
+              (v2Data?.openai && 'apiKey' in v2Data.openai) ||
                 (sync.settings?.openai && 'apiKey' in sync.settings.openai)
             ),
             hasSyncProxyField: Boolean(
-              (sync.settings_v2?.openai && 'apiProxy' in sync.settings_v2.openai) ||
+              (v2Data?.openai && 'apiProxy' in v2Data.openai) ||
                 (sync.settings?.openai && 'apiProxy' in sync.settings.openai)
             )
           }
@@ -402,8 +403,9 @@ test.describe('Test extension', () => {
 
     await background.evaluate(async () => {
       const { settings_v2, settings } = await chrome.storage.sync.get(['settings_v2', 'settings'])
+      const current = settings_v2?.data ?? settings_v2 ?? settings ?? {}
       await chrome.storage.sync.set({
-        settings_v2: { ...(settings_v2 ?? settings ?? {}), blacklist: ['reflow-test.example'] }
+        settings_v2: { data: { ...current, blacklist: ['reflow-test.example'] }, updatedAt: Date.now() }
       })
     })
 
@@ -420,8 +422,9 @@ test.describe('Test extension', () => {
 
     await background.evaluate(async () => {
       const { settings_v2, settings } = await chrome.storage.sync.get(['settings_v2', 'settings'])
+      const current = settings_v2?.data ?? settings_v2 ?? settings ?? {}
       await chrome.storage.sync.set({
-        settings_v2: { ...(settings_v2 ?? settings ?? {}), blacklist: [] }
+        settings_v2: { data: { ...current, blacklist: [] }, updatedAt: Date.now() }
       })
     })
 

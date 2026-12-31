@@ -16,12 +16,13 @@ import {
 } from '../storage'
 import {
   SettingType,
+  SettingsV2Envelope,
   MarkStyles,
   VALID_DICT_NAMES,
   VALID_MOUSE_KEYS,
   isValidHexColor,
   mergeSetting,
-  readSyncedSettings,
+  readSyncedSettingsWithTimestamp,
   runCredentialOperation,
   sanitizeSettingsForSync,
   settings as currentSettingsSignal,
@@ -293,7 +294,6 @@ export async function restoreBackupInBackground(rawJson: string): Promise<WordMa
     runCredentialOperation(async () => {
       await migrateToBitmap(dict)
 
-      const restoreTime = Date.now()
       const currentKnownRaw = await getAllKnownSync(dict)
       const currentKnown: WordMap = {}
       for (const rawWord of Object.keys(currentKnownRaw)) {
@@ -306,6 +306,8 @@ export async function restoreBackupInBackground(rawJson: string): Promise<WordMa
         StorageKey.context_tombstones,
         StorageKey.known_mutations,
         StorageKey.inferred_known_mutations,
+        StorageKey.pending_sync_flips,
+        StorageKey.last_committed_unindexed,
         StorageKey.context_update_timestamp,
         StorageKey.openai_api_key
       ]
@@ -335,6 +337,18 @@ export async function restoreBackupInBackground(rawJson: string): Promise<WordMa
       const prevMutations = normalizeMutations(rawPrevMutations)
       const backupMutations = normalizeMutations(backup[StorageKey.known_mutations])
 
+      // Pick a single authoritative restoreTime >= Date.now() and strictly above any touched word's
+      // prior/backup mutation timestamp so large restores (1,500+ words) share a single `commit.defaultTs`
+      // without needing per-word exception ops.
+      let maxTouchedMutationTs = 0
+      for (const word of new Set([...Object.keys(targetKnown), ...Object.keys(currentKnown)])) {
+        const pTs = prevMutations[word]?.timestamp ?? 0
+        const bTs = backupMutations[word]?.timestamp ?? 0
+        if (pTs > maxTouchedMutationTs) maxTouchedMutationTs = pTs
+        if (bTs > maxTouchedMutationTs) maxTouchedMutationTs = bTs
+      }
+      const restoreTime = Math.max(Date.now(), maxTouchedMutationTs + 1)
+
       const wordChanges: Record<string, 'known' | 'unknown'> = {}
       for (const word of new Set([...Object.keys(currentKnown), ...Object.keys(targetKnown)])) {
         if ((word in currentKnown) !== (word in targetKnown)) {
@@ -343,30 +357,20 @@ export async function restoreBackupInBackground(rawJson: string): Promise<WordMa
       }
 
       // Build authoritative mutation log:
-      // 1. Every word in targetKnown gets known >= restoreTime
-      // 2. Every word removed from currentKnown gets unknown >= restoreTime
+      // 1. Every word in targetKnown gets known @ restoreTime
+      // 2. Every word removed from currentKnown gets unknown @ restoreTime
       // 3. Every word absent from targetKnown preserves existing local & backup `unknown` records (max ts)
       //    so restoring an unrelated backup never forgets earlier deletions and resurrects words on cloud sync.
       const nextMutations: WordMutationLog = {}
       const wordTimestamps: Record<string, number> = {}
       for (const word of Object.keys(targetKnown)) {
-        const ts = Math.max(
-          restoreTime,
-          prevMutations[word]?.timestamp ?? 0,
-          backupMutations[word]?.timestamp ?? 0
-        )
-        nextMutations[word] = { state: 'known', timestamp: ts }
-        wordTimestamps[word] = ts
+        nextMutations[word] = { state: 'known', timestamp: restoreTime }
+        wordTimestamps[word] = restoreTime
       }
       for (const word of Object.keys(currentKnown)) {
         if (!(word in targetKnown)) {
-          const ts = Math.max(
-            restoreTime,
-            prevMutations[word]?.timestamp ?? 0,
-            backupMutations[word]?.timestamp ?? 0
-          )
-          nextMutations[word] = { state: 'unknown', timestamp: ts }
-          wordTimestamps[word] = ts
+          nextMutations[word] = { state: 'unknown', timestamp: restoreTime }
+          wordTimestamps[word] = restoreTime
         }
       }
       const absentUnknownWords = new Set<string>([
@@ -430,28 +434,43 @@ export async function restoreBackupInBackground(rawJson: string): Promise<WordMa
         }
       }
 
-      // Plan ALL sync mutations & snapshot exact prior sync values BEFORE mutating anything
+      // Plan TWO-PHASE sync commit & snapshot exact prior sync values BEFORE mutating anything:
+      // - Phase 1 writes uncommitted bitmaps/shards/staged ops + runs removals
+      // - Phase 2 publishes `known_sync_commit`, `knwon_update_timestamp`, and `settings_v2`
+      //   ONLY AFTER Phase 1 succeeds, so a failed remove never publishes committed ops or settings to other devices.
       const knownSyncPlan =
         Object.keys(wordChanges).length > 0
           ? await planKnownWordsSyncPatch(wordChanges, dict, restoreTime, { isProjection: true, wordTimestamps })
-          : { toSyncWrite: {}, toSyncRemove: [], hasChanges: false }
+          : {
+              phase1Write: {},
+              phase1Remove: [],
+              phase2Commit: {},
+              finalUnindexedWords: Array.from(new Set(targetUnindexed)).sort(),
+              hasChanges: false
+            }
 
       const sanitizedSettings = sanitizeSettingsForSync(backup[StorageKey.settings] ?? {})
-      const allSyncWrite: Record<string, any> = {
-        ...knownSyncPlan.toSyncWrite,
-        [StorageKey.settings_v2]: sanitizedSettings,
-        [StorageKey.settings_update_timestamp]: restoreTime
+      const settingsV2Envelope: SettingsV2Envelope = {
+        data: sanitizedSettings,
+        updatedAt: restoreTime
       }
-      const allSyncRemove: string[] = [...knownSyncPlan.toSyncRemove]
+      const phase1Write: Record<string, any> = { ...knownSyncPlan.phase1Write }
+      const phase1Remove: string[] = [...knownSyncPlan.phase1Remove]
+      const phase2Commit: Record<string, any> = {
+        ...knownSyncPlan.phase2Commit,
+        [StorageKey.settings_v2]: settingsV2Envelope
+      }
 
-      for (const [k, v] of Object.entries(allSyncWrite)) {
+      for (const [k, v] of Object.entries({ ...phase1Write, ...phase2Commit })) {
         const bytes = utf8ByteLength(JSON.stringify(v))
         if (bytes > 8192) {
           throw new Error(`Restore payload exceeds Chrome Sync per-item quota for key "${k}" (${bytes} bytes).`)
         }
       }
 
-      const touchedSyncKeys = Array.from(new Set([...Object.keys(allSyncWrite), ...allSyncRemove]))
+      const touchedSyncKeys = Array.from(
+        new Set([...Object.keys(phase1Write), ...phase1Remove, ...Object.keys(phase2Commit)])
+      )
       const rawPrevSync = await chrome.storage.sync.get(touchedSyncKeys)
       const prevSync: Record<string, any> = JSON.parse(JSON.stringify(rawPrevSync))
 
@@ -459,31 +478,41 @@ export async function restoreBackupInBackground(rawJson: string): Promise<WordMa
         typeof prevLocal[StorageKey.openai_api_key] === 'string' ? prevLocal[StorageKey.openai_api_key].trim() : ''
       const shouldWriteLegacyKey = Boolean(legacyKey && !existingLocalApiKey)
 
-      let syncCommitted = false
+      let syncPhase1Written = false
+      let syncPhase2Committed = false
       try {
-        // Step 1: Commit ALL local state first so a local/credential error NEVER publishes to chrome.storage.sync
+        // Step 1: Commit ALL local state first so a local/credential error NEVER touches chrome.storage.sync
         await chrome.storage.local.set({
           [StorageKey.context]: nextContexts,
           [StorageKey.context_tombstones]: nextTombstones,
           [StorageKey.known_mutations]: nextMutations,
           [StorageKey.inferred_known_mutations]: {},
+          [StorageKey.pending_sync_flips]: {},
+          [StorageKey.last_committed_unindexed]: knownSyncPlan.finalUnindexedWords,
           [StorageKey.context_update_timestamp]: restoreTime
         })
         if (shouldWriteLegacyKey) {
           await chrome.storage.local.set({ [StorageKey.openai_api_key]: legacyKey })
         }
 
-        // Step 2: Single unified sync write + cleanup (wrapped in try so partial remove failure triggers exact rollback)
-        recordProjectionWrites(allSyncWrite, allSyncRemove)
-        await chrome.storage.sync.set(allSyncWrite)
-        syncCommitted = true
-        if (allSyncRemove.length > 0) {
-          await chrome.storage.sync.remove(allSyncRemove)
+        // Step 2 (Phase 1): Write uncommitted bitmaps/shards/staged ops & remove obsolete shards
+        if (Object.keys(phase1Write).length > 0) {
+          recordProjectionWrites(phase1Write, phase1Remove)
+          await chrome.storage.sync.set(phase1Write)
+          syncPhase1Written = true
         }
+        if (phase1Remove.length > 0) {
+          await chrome.storage.sync.remove(phase1Remove)
+        }
+
+        // Step 3 (Phase 2): Commit marker + settings_v2 (ONLY after all Phase 1 writes & removals succeeded)
+        recordProjectionWrites(phase2Commit)
+        await chrome.storage.sync.set(phase2Commit)
+        syncPhase2Committed = true
 
         setSettings(sanitizedSettings)
       } catch (err) {
-        if (syncCommitted) {
+        if (syncPhase1Written || syncPhase2Committed) {
           try {
             const rollbackSyncSet: Record<string, any> = {}
             const rollbackSyncRemove: string[] = []
@@ -541,12 +570,9 @@ export async function getBackupData(): Promise<BackupData> {
     StorageKey.known_mutations,
     StorageKey.context_tombstones
   ])
-  const syncs = await chrome.storage.sync.get([
-    StorageKey.knwon_update_timestamp,
-    StorageKey.settings_update_timestamp
-  ])
+  const syncs = await chrome.storage.sync.get([StorageKey.knwon_update_timestamp])
   const knowns = await getAllKnownSync()
-  const sanitizedSettings = await readSyncedSettings()
+  const { settings: sanitizedSettings, updatedAt: settingsUpdateTimestamp } = await readSyncedSettingsWithTimestamp()
   const sanitizedContexts = sanitizeContextsForExport(cleanupContexts(locals[StorageKey.context] || {}, knowns))
   const sanitizedTombstones = sanitizeTombstones(locals[StorageKey.context_tombstones])
 
@@ -555,7 +581,7 @@ export async function getBackupData(): Promise<BackupData> {
     [StorageKey.settings]: sanitizedSettings,
     [StorageKey.context]: sanitizedContexts,
     [StorageKey.knwon_update_timestamp]: syncs[StorageKey.knwon_update_timestamp] ?? 0,
-    [StorageKey.settings_update_timestamp]: syncs[StorageKey.settings_update_timestamp] ?? 0,
+    [StorageKey.settings_update_timestamp]: settingsUpdateTimestamp,
     [StorageKey.context_update_timestamp]: locals[StorageKey.context_update_timestamp] ?? 0,
     [StorageKey.known_mutations]: locals[StorageKey.known_mutations] ?? {},
     [StorageKey.context_tombstones]: sanitizedTombstones

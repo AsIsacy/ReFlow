@@ -17,11 +17,11 @@ import {
 } from '../lib/storage'
 import {
   settings,
-  LEGACY_MIGRATION_RETRY_ALARM,
   migrateLegacyCredentialsFromSync,
   applyOpenAICredentialsUpdate,
   applySettingsPatchInBackground,
-  getOpenAICredentialsState
+  getOpenAICredentialsState,
+  unwrapSettingsV2
 } from '../lib/settings'
 import {
   isGoogleDriveSyncEnabled,
@@ -494,7 +494,7 @@ chrome.storage.onChanged.addListener(async (changes, namespace) => {
     namespace === 'sync' &&
     (changes[StorageKey.knwon_update_timestamp] ||
       changes[StorageKey.known_sync_ops] ||
-      changes[StorageKey.known_sync_meta] ||
+      changes[StorageKey.known_sync_commit] ||
       changes[StorageKey.unindexed_known] ||
       Object.keys(changes).some(
         k =>
@@ -511,7 +511,8 @@ chrome.storage.onChanged.addListener(async (changes, namespace) => {
     })
   }
   if (namespace === 'sync' && changes[StorageKey.settings_v2]) {
-    const { oldValue, newValue } = changes[StorageKey.settings_v2]
+    const oldValue = unwrapSettingsV2(changes[StorageKey.settings_v2].oldValue)
+    const newValue = unwrapSettingsV2(changes[StorageKey.settings_v2].newValue)
     if (oldValue?.showBadgeCount !== newValue?.showBadgeCount) {
       knowns = knowns ?? (await getAllKnownSync())
       updateBadge(knowns)
@@ -526,7 +527,7 @@ chrome.storage.onChanged.addListener(async (changes, namespace) => {
       newValue?.githubGistId
     ) {
       migrateLegacyCredentialsFromSync().catch(e => {
-        console.error('[settings] legacy credential migration failed:', e)
+        console.error('[settings] legacy credential import failed:', e)
       })
     }
     if (oldValue?.showBadgeCount !== newValue?.showBadgeCount) {
@@ -539,16 +540,6 @@ chrome.storage.onChanged.addListener(async (changes, namespace) => {
     }
   }
 })
-
-if (chrome.alarms?.onAlarm) {
-  chrome.alarms.onAlarm.addListener(({ name }) => {
-    if (name === LEGACY_MIGRATION_RETRY_ALARM) {
-      migrateLegacyCredentialsFromSync().catch(e => {
-        console.error('[settings] retry legacy credential migration failed:', e)
-      })
-    }
-  })
-}
 
 // Run serialized credential migration once when the service worker wakes
 migrateLegacyCredentialsFromSync().catch(e => {

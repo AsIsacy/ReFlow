@@ -19,9 +19,10 @@ import {
   DEFAULT_OPENAI_API_PROXY,
   getOpenAICredentialsState,
   isValidOpenAIApiProxy,
-  LEGACY_MIGRATION_RETRY_ALARM,
   migrateLegacyCredentialsFromSync,
-  sanitizeSettingsForSync
+  purgeLegacyCredentialsFromSync,
+  sanitizeSettingsForSync,
+  unwrapSettingsV2
 } from '../../src/lib/settings'
 import {
   getBackupData,
@@ -168,6 +169,7 @@ describe('surgical bitmap patching, projection isolation & cross-device sync rec
     await syncUpKnowns(['date'], { apple: 'o', date: 'o' }, 500)
     const afterBucket = sharedSync._b_0
     const syncedOps = sharedSync[StorageKey.known_sync_ops]
+    const syncedCommit = sharedSync[StorageKey.known_sync_commit]
 
     // Simulate a SEPARATE Device B (no in-process projection signatures!) receiving the Chrome Sync diff
     clearExpectedProjectionSignatures()
@@ -177,6 +179,7 @@ describe('surgical bitmap patching, projection isolation & cross-device sync rec
         migrated_to_bitmap: true,
         _b_0: afterBucket,
         [StorageKey.known_sync_ops]: syncedOps,
+        [StorageKey.known_sync_commit]: syncedCommit,
         [StorageKey.knwon_update_timestamp]: 500
       }
     )
@@ -185,6 +188,7 @@ describe('surgical bitmap patching, projection isolation & cross-device sync rec
       {
         _b_0: { oldValue: beforeBucket, newValue: afterBucket },
         [StorageKey.known_sync_ops]: { oldValue: undefined, newValue: syncedOps },
+        [StorageKey.known_sync_commit]: { oldValue: undefined, newValue: syncedCommit },
         [StorageKey.knwon_update_timestamp]: { oldValue: 0, newValue: 500 }
       },
       dict,
@@ -210,8 +214,18 @@ describe('surgical bitmap patching, projection isolation & cross-device sync rec
     const existingLargeOps = Array.from({ length: 220 }, (_, i) => ({
       w: `existingword_${String(i).padStart(4, '0')}`,
       s: 'k' as const,
-      t: 500
+      t: 500,
+      tx: 'tx_prev'
     }))
+    const prevCommit = {
+      v: 2 as const,
+      txId: 'tx_prev',
+      recentTx: ['tx_prev'],
+      ts: 500,
+      defaultTs: 500,
+      unindexedHash: 'init',
+      seq: 1
+    }
     const { syncStore: sharedSync } = createMockChromeStorage(
       { [StorageKey.dict]: dict, [StorageKey.known_mutations]: {} },
       {
@@ -219,7 +233,7 @@ describe('surgical bitmap patching, projection isolation & cross-device sync rec
         _b_0: '0'.repeat(400),
         [StorageKey.known_sync_ops]: existingLargeOps.slice(0, 120),
         _o_1: existingLargeOps.slice(120),
-        [StorageKey.known_sync_meta]: { v: 2, seq: 1, ts: 500 },
+        [StorageKey.known_sync_commit]: prevCommit,
         [StorageKey.knwon_update_timestamp]: 500
       }
     )
@@ -228,7 +242,7 @@ describe('surgical bitmap patching, projection isolation & cross-device sync rec
     await mergeKnowns({ apple: 'o' }, 100, { apple: { state: 'known', timestamp: 100 } })
     const afterBucket = sharedSync._b_0
 
-    // Simulate separate Device B receiving the diff
+    // Simulate separate Device B receiving the committed diff
     clearExpectedProjectionSignatures()
     const { localStore: deviceBLocal } = createMockChromeStorage(
       { [StorageKey.dict]: dict, [StorageKey.known_mutations]: {} },
@@ -237,7 +251,7 @@ describe('surgical bitmap patching, projection isolation & cross-device sync rec
         _b_0: afterBucket,
         [StorageKey.known_sync_ops]: sharedSync[StorageKey.known_sync_ops],
         _o_1: sharedSync._o_1,
-        [StorageKey.known_sync_meta]: sharedSync[StorageKey.known_sync_meta],
+        [StorageKey.known_sync_commit]: sharedSync[StorageKey.known_sync_commit],
         [StorageKey.knwon_update_timestamp]: 500
       }
     )
@@ -245,7 +259,14 @@ describe('surgical bitmap patching, projection isolation & cross-device sync rec
     await reconcileSyncKnownChanges(
       {
         _b_0: { oldValue: beforeBucket, newValue: afterBucket },
-        [StorageKey.known_sync_ops]: { oldValue: existingLargeOps.slice(0, 120), newValue: sharedSync[StorageKey.known_sync_ops] },
+        [StorageKey.known_sync_ops]: {
+          oldValue: existingLargeOps.slice(0, 120),
+          newValue: sharedSync[StorageKey.known_sync_ops]
+        },
+        [StorageKey.known_sync_commit]: {
+          oldValue: prevCommit,
+          newValue: sharedSync[StorageKey.known_sync_commit]
+        },
         [StorageKey.knwon_update_timestamp]: { oldValue: 500, newValue: 500 }
       },
       dict,
@@ -263,47 +284,97 @@ describe('surgical bitmap patching, projection isolation & cross-device sync rec
     expect(known.apple).toBeUndefined()
   })
 
-  it('defers unmatched modern bitmap flips until known_sync_ops arrives AND corrects bootstrap inferred timestamps down to exact t100', async () => {
+  it('defers modern Phase 1 flips persistently until known_sync_commit arrives, AND handles mixed-version legacy v1.2.4 deletions without resurrection', async () => {
     const emptyBucket = '0'.repeat(400)
     const appleBucket = '1' + '0'.repeat(399)
+    const prevCommit = {
+      v: 2 as const,
+      txId: 'tx_1',
+      recentTx: ['tx_1'],
+      ts: 500,
+      defaultTs: 500,
+      unindexedHash: 'empty',
+      seq: 1
+    }
 
-    // Case A: Modern profile already has known_sync_meta -> Event 1 (bitmap only) defers, Event 2 commits exact t=100
+    // Case A: Modern Phase 1 (bitmap arrives without commit & without global ts advancing) -> persisted in pending_sync_flips
     const { localStore: modernLocal, syncStore: modernSync } = createMockChromeStorage(
       { [StorageKey.dict]: dict, [StorageKey.known_mutations]: {} },
       {
         migrated_to_bitmap: true,
         _b_0: appleBucket,
-        [StorageKey.known_sync_meta]: { v: 2, seq: 1, ts: 500 },
-        [StorageKey.known_sync_ops]: [{ w: 'date', s: 'k', t: 500 }],
+        [StorageKey.known_sync_commit]: prevCommit,
+        [StorageKey.known_sync_ops]: [{ w: 'date', s: 'k', t: 500, tx: 'tx_1' }],
         [StorageKey.knwon_update_timestamp]: 500
       }
     )
     await reconcileSyncKnownChanges(
       {
-        _b_0: { oldValue: emptyBucket, newValue: appleBucket },
-        [StorageKey.knwon_update_timestamp]: { oldValue: 0, newValue: 500 }
+        _b_0: { oldValue: emptyBucket, newValue: appleBucket }
       },
       dict,
       500
     )
-    // Deferred — MUST NOT forge t=500!
     expect(modernLocal[StorageKey.known_mutations].apple).toBeUndefined()
+    expect(modernLocal[StorageKey.pending_sync_flips].apple?.state).toBe('known')
 
+    // Phase 2 commit arrives with exact op for tx_2 -> resolves pending flip to exact t=100
+    const nextCommit = {
+      v: 2 as const,
+      txId: 'tx_2',
+      recentTx: ['tx_2', 'tx_1'],
+      ts: 500,
+      defaultTs: 500,
+      unindexedHash: 'empty',
+      seq: 2
+    }
     const updatedOps = [
-      { w: 'apple', s: 'k', t: 100 },
-      { w: 'date', s: 'k', t: 500 }
+      { w: 'apple', s: 'k', t: 100, tx: 'tx_2' },
+      { w: 'date', s: 'k', t: 500, tx: 'tx_1' }
     ]
     modernSync[StorageKey.known_sync_ops] = updatedOps
+    modernSync[StorageKey.known_sync_commit] = nextCommit
     await reconcileSyncKnownChanges(
       {
-        [StorageKey.known_sync_ops]: { oldValue: [{ w: 'date', s: 'k', t: 500 }], newValue: updatedOps }
+        [StorageKey.known_sync_ops]: { oldValue: [{ w: 'date', s: 'k', t: 500, tx: 'tx_1' }], newValue: updatedOps },
+        [StorageKey.known_sync_commit]: { oldValue: prevCommit, newValue: nextCommit }
       },
       dict,
       500
     )
     expect(modernLocal[StorageKey.known_mutations].apple).toEqual({ state: 'known', timestamp: 100 })
+    expect(modernLocal[StorageKey.pending_sync_flips].apple).toBeUndefined()
 
-    // Case B: Bootstrap profile (no known_sync_ops/meta yet) -> Event 1 infers t=500, Event 2 corrects DOWN to t=100
+    // Case B: Mixed-version legacy v1.2.4 client deletes apple at t=600 (updates ONLY _b_0 & knwon_update_timestamp, NEVER known_sync_commit)
+    clearExpectedProjectionSignatures()
+    const { localStore: mixedLocal } = createMockChromeStorage(
+      {
+        [StorageKey.dict]: dict,
+        [StorageKey.known_mutations]: { apple: { state: 'known', timestamp: 100 } }
+      },
+      {
+        migrated_to_bitmap: true,
+        _b_0: emptyBucket,
+        [StorageKey.known_sync_commit]: nextCommit, // still at ts=500!
+        [StorageKey.knwon_update_timestamp]: 600 // legacy v1.2.4 advanced global ts to 600!
+      }
+    )
+    await reconcileSyncKnownChanges(
+      {
+        _b_0: { oldValue: appleBucket, newValue: emptyBucket },
+        [StorageKey.knwon_update_timestamp]: { oldValue: 500, newValue: 600 }
+      },
+      dict,
+      600
+    )
+    // Legacy deletion MUST be applied immediately (NOT starved waiting for non-existent v2 commit!)
+    expect(mixedLocal[StorageKey.known_mutations].apple).toEqual({ state: 'unknown', timestamp: 600 })
+
+    // Next cloud merge with older backup (apple@100) MUST NOT resurrect apple!
+    const [mergedKnown] = await mergeKnowns({ apple: 'o' }, 100, { apple: { state: 'known', timestamp: 100 } })
+    expect(mergedKnown.apple).toBeUndefined()
+
+    // Case C: Bootstrap profile (no known_sync_commit yet) -> Event 1 infers t=500, Event 2 commit corrects DOWN to t=100
     clearExpectedProjectionSignatures()
     const { localStore: bootLocal, syncStore: bootSync } = createMockChromeStorage(
       { [StorageKey.dict]: dict, [StorageKey.known_mutations]: {} },
@@ -323,15 +394,111 @@ describe('surgical bitmap patching, projection isolation & cross-device sync rec
     )
     expect(bootLocal[StorageKey.known_mutations].apple).toEqual({ state: 'known', timestamp: 500 })
 
-    bootSync[StorageKey.known_sync_ops] = [{ w: 'apple', s: 'k', t: 100 }]
+    bootSync[StorageKey.known_sync_ops] = [{ w: 'apple', s: 'k', t: 100, tx: 'tx_boot' }]
+    bootSync[StorageKey.known_sync_commit] = {
+      v: 2,
+      txId: 'tx_boot',
+      recentTx: ['tx_boot'],
+      ts: 500,
+      defaultTs: 500,
+      unindexedHash: 'empty',
+      seq: 1
+    }
     await reconcileSyncKnownChanges(
       {
-        [StorageKey.known_sync_ops]: { oldValue: undefined, newValue: [{ w: 'apple', s: 'k', t: 100 }] }
+        [StorageKey.known_sync_ops]: { oldValue: undefined, newValue: bootSync[StorageKey.known_sync_ops] },
+        [StorageKey.known_sync_commit]: { oldValue: undefined, newValue: bootSync[StorageKey.known_sync_commit] }
       },
       dict,
       500
     )
     expect(bootLocal[StorageKey.known_mutations].apple).toEqual({ state: 'known', timestamp: 100 })
+  })
+
+  it('never marks a preserved unindexed word unknown when source shard removal arrives FIRST before target shard & commit', async () => {
+    // Device A migrates `unindexed_known: ['keptword']` -> `_u_0: ['keptword', 'addedword']`
+    const { syncStore: senderSync } = createMockChromeStorage(
+      { [StorageKey.dict]: dict, [StorageKey.known_mutations]: {} },
+      { migrated_to_bitmap: true, [StorageKey.unindexed_known]: ['keptword'] }
+    )
+    await syncUpKnowns(['addedword'], { keptword: 'o', addedword: 'o' }, 500)
+    const committedShard = senderSync._u_0
+    const committedOps = senderSync[StorageKey.known_sync_ops]
+    const committedRecord = senderSync[StorageKey.known_sync_commit]
+
+    // Separate Device B receives events in WORST-CASE REVERSE ORDER:
+    // Event 1: ONLY `unindexed_known` deletion arrives (before `_u_0` and before `known_sync_commit`!)
+    clearExpectedProjectionSignatures()
+    const { localStore: devBLocal, syncStore: devBSync } = createMockChromeStorage(
+      { [StorageKey.dict]: dict, [StorageKey.known_mutations]: {} },
+      { migrated_to_bitmap: true }
+    )
+
+    await reconcileSyncKnownChanges(
+      {
+        [StorageKey.unindexed_known]: { oldValue: ['keptword'], newValue: undefined }
+      },
+      dict,
+      500
+    )
+    // Torn intermediate state MUST NOT emit a false `unknown` mutation for `keptword`!
+    expect(devBLocal[StorageKey.known_mutations].keptword).toBeUndefined()
+
+    // Event 2: `_u_0`, `known_sync_ops`, and `known_sync_commit` arrive -> verified complete batch!
+    devBSync._u_0 = committedShard
+    devBSync[StorageKey.known_sync_ops] = committedOps
+    devBSync[StorageKey.known_sync_commit] = committedRecord
+    await reconcileSyncKnownChanges(
+      {
+        _u_0: { oldValue: undefined, newValue: committedShard },
+        [StorageKey.known_sync_ops]: { oldValue: undefined, newValue: committedOps },
+        [StorageKey.known_sync_commit]: { oldValue: undefined, newValue: committedRecord }
+      },
+      dict,
+      500
+    )
+
+    expect(devBLocal[StorageKey.known_mutations].keptword).toBeUndefined()
+    expect(devBLocal[StorageKey.known_mutations].addedword).toEqual({ state: 'known', timestamp: 500 })
+
+    // Subsequent cloud merge preserves `keptword`!
+    const [merged] = await mergeKnowns({ keptword: 'o' }, 100, { keptword: { state: 'known', timestamp: 100 } })
+    expect(merged.keptword).toBe('o')
+    expect(merged.addedword).toBe('o')
+  })
+
+  it('handles 1,500+ real dictionary words in restore, set_all_known, and distinct-timestamp cloud merge without shard overflow', async () => {
+    const bigDict: WordInfoMap = {}
+    const bigKnown: Record<string, 'o'> = {}
+    const bigDistinctMutations: Record<string, { state: 'known'; timestamp: number }> = {}
+    for (let i = 0; i < 1500; i++) {
+      const w = `vocabword${String(i).padStart(4, '0')}`
+      bigDict[w] = { o: w, l: '4', i }
+      bigKnown[w] = 'o'
+      bigDistinctMutations[w] = { state: 'known', timestamp: 1000 + i }
+    }
+
+    // 1. Full restore of 1,500 words succeeds cleanly in one atomic batch
+    createMockChromeStorage({ [StorageKey.dict]: bigDict }, { migrated_to_bitmap: true })
+    await restoreBackupInBackground(
+      JSON.stringify({
+        known: bigKnown,
+        context: {},
+        settings: { markStyle: 'none', colors: ['#112233', '#445566'] }
+      })
+    )
+    expect(Object.keys(await getAllKnownSync(bigDict))).toHaveLength(1500)
+
+    // 2. Bulk mark-all-known (`syncUpKnowns`) of 1,500 words succeeds cleanly
+    createMockChromeStorage({ [StorageKey.dict]: bigDict }, { migrated_to_bitmap: true })
+    await syncUpKnowns(Object.keys(bigKnown), bigKnown, 9000)
+    expect(Object.keys(await getAllKnownSync(bigDict))).toHaveLength(1500)
+
+    // 3. Cloud merge importing 1,500 words with 1,500 DISTINCT historical timestamps chunks cleanly under 8KB/item
+    createMockChromeStorage({ [StorageKey.dict]: bigDict }, { migrated_to_bitmap: true })
+    const [merged] = await mergeKnowns(bigKnown, 2500, bigDistinctMutations)
+    expect(Object.keys(merged)).toHaveLength(1500)
+    expect(Object.keys(await getAllKnownSync(bigDict))).toHaveLength(1500)
   })
 
   it('does NOT emit false known mutation when an unindexed word moves to another shard and the target shard arrives first', async () => {
@@ -590,8 +757,8 @@ describe('migrateToBitmap safety & sharded unindexed word retention (>8KB)', () 
   })
 })
 
-describe('serialized settings/credential queue & exact proxy approval', () => {
-  it('regular preference patch serialized with migration never writes legacy API key back into sync', async () => {
+describe('serialized settings/credential queue, v2 timestamp isolation & read-only legacy import', () => {
+  it('auto-import reads legacy credentials into local without overwriting legacy sync.settings, while modern prefs write to settings_v2 envelope', async () => {
     const { localStore, syncStore } = createMockChromeStorage(
       {},
       {
@@ -608,22 +775,28 @@ describe('serialized settings/credential queue & exact proxy approval', () => {
       }
     )
 
-    // Run regular setting patch and migration concurrently on the single background queue
     await Promise.all([
       migrateLegacyCredentialsFromSync(),
-      applySettingsPatchInBackground({ showCnTrans: false })
+      applySettingsPatchInBackground({ showCnTrans: false }, 250)
     ])
 
     expect(localStore[StorageKey.openai_api_key]).toBe('sk-legacy-secret')
     expect(localStore[StorageKey.openai_pending_proxy]).toBe('https://legacy-proxy.example/v1/chat/completions')
-    expect(syncStore[StorageKey.settings_v2].showCnTrans).toBe(false)
-    expect('apiKey' in syncStore[StorageKey.settings_v2].openai).toBe(false)
-    expect('apiProxy' in syncStore[StorageKey.settings_v2].openai).toBe(false)
+    // Modern preferences live in self-versioned `settings_v2` without credentials
+    expect(syncStore[StorageKey.settings_v2].updatedAt).toBe(250)
+    expect(syncStore[StorageKey.settings_v2].data.showCnTrans).toBe(false)
+    expect('apiKey' in syncStore[StorageKey.settings_v2].data.openai).toBe(false)
+    expect('apiProxy' in syncStore[StorageKey.settings_v2].data.openai).toBe(false)
+    // Legacy `sync.settings` is NEVER blindly overwritten during automatic background migration
+    expect(syncStore[StorageKey.settings].openai.apiKey).toBe('sk-legacy-secret')
+
+    // Explicit user-initiated cleanup scrubs legacy credentials only after verifying local persistence
+    await purgeLegacyCredentialsFromSync()
     expect('apiKey' in syncStore[StorageKey.settings].openai).toBe(false)
     expect('apiProxy' in syncStore[StorageKey.settings].openai).toBe(false)
   })
 
-  it('loops migration when a new legacy API key arrives mid-migration and isolates modern writes on settings_v2', async () => {
+  it('never clobbers a late-arriving legacy API key in sync.settings because background import is strictly read-only on sync.settings', async () => {
     const { localStore, syncStore } = createMockChromeStorage(
       {},
       {
@@ -639,49 +812,7 @@ describe('serialized settings/credential queue & exact proxy approval', () => {
       }
     )
 
-    // Inject a newly arrived legacy apiKey right before the second sync.get inside migrateLegacyCredentialsLocked
-    let settingsReadCount = 0
-    const origSyncGet = chrome.storage.sync.get as ReturnType<typeof vi.fn>
-    const wrappedGet = origSyncGet.getMockImplementation()!
-    origSyncGet.mockImplementation(async (keys?: any) => {
-      if (keys === StorageKey.settings) {
-        settingsReadCount++
-        if (settingsReadCount === 2) {
-          syncStore[StorageKey.settings] = {
-            ...syncStore[StorageKey.settings],
-            openai: {
-              ...syncStore[StorageKey.settings].openai,
-              apiKey: 'sk-arrived-mid-migration'
-            }
-          }
-        }
-      }
-      return wrappedGet(keys)
-    })
-
-    await applySettingsPatchInBackground({ showCnTrans: false })
-
-    expect(localStore[StorageKey.openai_api_key]).toBe('sk-arrived-mid-migration')
-    expect(localStore[StorageKey.openai_pending_proxy]).toBe('https://legacy-proxy.example/v1/chat/completions')
-    expect(syncStore[StorageKey.settings_v2].showCnTrans).toBe(false)
-    expect('apiKey' in syncStore[StorageKey.settings_v2].openai).toBe(false)
-    expect('apiProxy' in syncStore[StorageKey.settings_v2].openai).toBe(false)
-    expect('apiKey' in syncStore[StorageKey.settings].openai).toBe(false)
-    expect('apiProxy' in syncStore[StorageKey.settings].openai).toBe(false)
-  })
-
-  it('never overwrites a late-arriving legacy API key in sync.settings when writing settings_v2, and schedules retry if 5 passes exhaust', async () => {
-    const { localStore, syncStore, alarms } = createMockChromeStorage(
-      {},
-      {
-        [StorageKey.settings]: {
-          showCnTrans: true,
-          openai: { model: 'gpt-4o-mini', prompt: 'test', customModel: '' }
-        }
-      }
-    )
-
-    // Simulate a legacy device writing an apiKey to `sync.settings` right AFTER our first read returned clean
+    // Simulate a legacy v1.2.4 device delivering a new apiKey right after our first read
     const origSyncGet = chrome.storage.sync.get as ReturnType<typeof vi.fn>
     const wrappedGet = origSyncGet.getMockImplementation()!
     let injectedLate = false
@@ -691,45 +822,52 @@ describe('serialized settings/credential queue & exact proxy approval', () => {
         injectedLate = true
         syncStore[StorageKey.settings] = {
           ...syncStore[StorageKey.settings],
-          openai: { ...syncStore[StorageKey.settings].openai, apiKey: 'sk-arrived-after-clean-read' }
+          openai: { ...syncStore[StorageKey.settings].openai, apiKey: 'sk-late-from-legacy-device' }
         }
       }
       return res
     })
 
-    await applySettingsPatchInBackground({ showCnTrans: false })
+    await applySettingsPatchInBackground({ showCnTrans: false }, 300)
 
-    // Modern write went to `settings_v2`, so late legacy key in `sync.settings` was NEVER overwritten!
-    expect(syncStore[StorageKey.settings_v2].showCnTrans).toBe(false)
-    expect(syncStore[StorageKey.settings].openai.apiKey).toBe('sk-arrived-after-clean-read')
+    // Legacy key in `sync.settings` was NEVER overwritten!
+    expect(syncStore[StorageKey.settings].openai.apiKey).toBe('sk-late-from-legacy-device')
+    expect(syncStore[StorageKey.settings_v2].data.showCnTrans).toBe(false)
 
-    // Subsequent migration picks it up cleanly
+    // Next sync change import picks it up into local
     await migrateLegacyCredentialsFromSync()
-    expect(localStore[StorageKey.openai_api_key]).toBe('sk-arrived-after-clean-read')
-    expect('apiKey' in syncStore[StorageKey.settings].openai).toBe(false)
+    expect(localStore[StorageKey.openai_api_key]).toBe('sk-late-from-legacy-device')
+  })
 
-    // Also test retry exhaustion: legacy field keeps mutating on every scrub -> schedules retry alarm without discarding
-    let mutationRound = 0
-    syncStore[StorageKey.settings] = {
-      openai: { apiKey: 'sk-round-0', model: 'gpt-4o-mini', prompt: 'test', customModel: '' }
-    }
-    origSyncGet.mockImplementation(async (keys?: any) => {
-      if (keys === StorageKey.settings) {
-        mutationRound++
-        // Every even read (the post-migrate re-read) has a fresh key so scrub never removes it
-        if (mutationRound % 2 === 0) {
-          syncStore[StorageKey.settings] = {
-            openai: { apiKey: `sk-round-${mutationRound}`, model: 'gpt-4o-mini', prompt: 'test', customModel: '' }
-          }
-        }
+  it('uses independent settings_v2.updatedAt so a legacy settings_update_timestamp advance does NOT reject a newer cloud update', async () => {
+    const { syncStore } = createMockChromeStorage(
+      {},
+      {
+        [StorageKey.settings_v2]: {
+          data: { showCnTrans: true, markStyle: 'none', colors: ['#9FB0EF', '#C175D8'] },
+          updatedAt: 100
+        },
+        // Legacy device advanced shared legacy timestamp to 500
+        [StorageKey.settings_update_timestamp]: 500
       }
-      return wrappedGet(keys)
+    )
+
+    const appData = await getBackupData()
+    expect(appData[StorageKey.settings_update_timestamp]).toBe(100)
+
+    // Cloud backup at t=200 > v2 updatedAt 100 -> MUST apply cloud update despite legacy ts=500!
+    const merged = await getMergedData(appData, {
+      known: {},
+      context: {},
+      settings: { showCnTrans: false, markStyle: 'underline', colors: ['#9FB0EF', '#C175D8'] },
+      knwon_update_timestamp: 0,
+      context_update_timestamp: 0,
+      settings_update_timestamp: 200
     })
 
-    const result = await migrateLegacyCredentialsFromSync()
-    expect(result.pending).toBe(true)
-    expect(alarms.create).toHaveBeenCalledWith(LEGACY_MIGRATION_RETRY_ALARM, { delayInMinutes: 1 })
-    expect(syncStore[StorageKey.settings].openai.apiKey).toMatch(/^sk-round-/)
+    expect(merged.settings.showCnTrans).toBe(false)
+    expect(merged.settings.markStyle).toBe('underline')
+    expect(unwrapSettingsV2(syncStore[StorageKey.settings_v2])?.showCnTrans).toBe(false)
   })
 
   it('rejects proxy approval if pendingProxy changed to a different URL since the UI displayed it', async () => {
@@ -834,11 +972,21 @@ describe('strict backup validation, centralized restore & Google Drive gating', 
     expect(localStore[StorageKey.known_mutations].banana.state).toBe('unknown')
     expect(localStore[StorageKey.context].apple[0].text).toBe('Restored')
     expect(localStore[StorageKey.openai_api_key]).toBe('sk-restored-legacy')
-    expect('apiKey' in syncStore[StorageKey.settings_v2].openai).toBe(false)
-    expect(syncStore[StorageKey.settings_v2].markStyle).toBe('underline')
+    expect('apiKey' in syncStore[StorageKey.settings_v2].data.openai).toBe(false)
+    expect(syncStore[StorageKey.settings_v2].data.markStyle).toBe('underline')
   })
 
-  it('does NOT modify local API key, settings, or sync metadata when restore fails on bitmap quota error, local key error, or sync.remove error', async () => {
+  it('does NOT modify local API key, settings, or leave committed ops on another device when restore fails on quota, local key, or sync.remove', async () => {
+    const prevCommit = {
+      v: 2 as const,
+      txId: 'tx_prev',
+      recentTx: ['tx_prev'],
+      ts: 100,
+      defaultTs: 100,
+      unindexedHash: 'prev_u_hash',
+      seq: 1
+    }
+
     // Case A: sync.set quota failure -> local API key and settings_v2 remain untouched
     const { localStore, syncStore } = createMockChromeStorage(
       {
@@ -848,8 +996,7 @@ describe('strict backup validation, centralized restore & Google Drive gating', 
       {
         migrated_to_bitmap: true,
         _b_0: '100' + '0'.repeat(397),
-        [StorageKey.settings_v2]: { markStyle: 'none', colors: ['#9FB0EF', '#C175D8'] },
-        [StorageKey.settings_update_timestamp]: 100
+        [StorageKey.settings_v2]: { data: { markStyle: 'none', colors: ['#9FB0EF', '#C175D8'] }, updatedAt: 100 }
       },
       { failSyncSet: true }
     )
@@ -866,18 +1013,18 @@ describe('strict backup validation, centralized restore & Google Drive gating', 
 
     await expect(restoreBackupInBackground(payload)).rejects.toThrow(/quota/i)
     expect(localStore[StorageKey.openai_api_key]).toBe('')
-    expect(syncStore[StorageKey.settings_v2].markStyle).toBe('none')
+    expect(syncStore[StorageKey.settings_v2].data.markStyle).toBe('none')
 
-    // Case B: local openai_api_key write fails -> chrome.storage.sync is NEVER touched (no premature publication!)
+    // Case B: local openai_api_key write fails -> chrome.storage.sync is NEVER touched
     const { localStore: localB, syncStore: syncB } = createMockChromeStorage(
       { [StorageKey.dict]: dict },
       {
         migrated_to_bitmap: true,
         _b_0: '100' + '0'.repeat(397),
-        [StorageKey.known_sync_ops]: [{ w: 'apple', s: 'k', t: 100 }],
+        [StorageKey.known_sync_ops]: [{ w: 'apple', s: 'k', t: 100, tx: 'tx_prev' }],
+        [StorageKey.known_sync_commit]: prevCommit,
         [StorageKey.knwon_update_timestamp]: 100,
-        [StorageKey.settings_v2]: { markStyle: 'none', colors: ['#9FB0EF', '#C175D8'] },
-        [StorageKey.settings_update_timestamp]: 100
+        [StorageKey.settings_v2]: { data: { markStyle: 'none', colors: ['#9FB0EF', '#C175D8'] }, updatedAt: 100 }
       }
     )
     const origLocalSet = chrome.storage.local.set as ReturnType<typeof vi.fn>
@@ -891,23 +1038,37 @@ describe('strict backup validation, centralized restore & Google Drive gating', 
 
     await expect(restoreBackupInBackground(payload)).rejects.toThrow(/local key write failure/i)
     expect(chrome.storage.sync.set).not.toHaveBeenCalled()
-    expect(syncB[StorageKey.settings_v2].markStyle).toBe('none')
-    expect(syncB[StorageKey.known_sync_ops]).toEqual([{ w: 'apple', s: 'k', t: 100 }])
+    expect(syncB[StorageKey.settings_v2].data.markStyle).toBe('none')
+    expect(syncB[StorageKey.known_sync_ops]).toEqual([{ w: 'apple', s: 'k', t: 100, tx: 'tx_prev' }])
     expect(localB[StorageKey.openai_api_key]).toBeUndefined()
 
-    // Case C: sync.set succeeds then sync.remove fails (removing old unindexed shard) -> exact rollback of sync + local
+    // Case C: Phase 1 sync.set replicates to Device B, then sync.remove throws ->
+    // Device B ignores uncommitted tx ops AND Device A rolls back exact state (both devices clean!)
+    const initialBucket = '100' + '0'.repeat(397)
     const { localStore: localC, syncStore: syncC } = createMockChromeStorage(
       { [StorageKey.dict]: dict },
       {
         migrated_to_bitmap: true,
-        _b_0: '100' + '0'.repeat(397),
+        _b_0: initialBucket,
         _u_0: ['customunindexed'],
-        [StorageKey.known_sync_ops]: [{ w: 'apple', s: 'k', t: 100 }],
+        [StorageKey.known_sync_ops]: [{ w: 'apple', s: 'k', t: 100, tx: 'tx_prev' }],
+        [StorageKey.known_sync_commit]: prevCommit,
         [StorageKey.knwon_update_timestamp]: 100,
-        [StorageKey.settings_v2]: { markStyle: 'none', colors: ['#9FB0EF', '#C175D8'] },
-        [StorageKey.settings_update_timestamp]: 100
+        [StorageKey.settings_v2]: { data: { markStyle: 'none', colors: ['#9FB0EF', '#C175D8'] }, updatedAt: 100 }
       }
     )
+
+    // Capture Phase 1 sync.set payload as if it replicated to Device B before sync.remove threw
+    let replicatedPhase1: Record<string, any> | null = null
+    const origSyncSet = chrome.storage.sync.set as ReturnType<typeof vi.fn>
+    const wrappedSyncSet = origSyncSet.getMockImplementation()!
+    origSyncSet.mockImplementation(async (items: Record<string, any>) => {
+      if (!replicatedPhase1) {
+        replicatedPhase1 = JSON.parse(JSON.stringify(items))
+      }
+      return wrappedSyncSet(items)
+    })
+
     const origSyncRemove = chrome.storage.sync.remove as ReturnType<typeof vi.fn>
     const wrappedSyncRemove = origSyncRemove.getMockImplementation()!
     let failedOnce = false
@@ -920,13 +1081,62 @@ describe('strict backup validation, centralized restore & Google Drive gating', 
     })
 
     await expect(restoreBackupInBackground(payload)).rejects.toThrow(/sync\.remove failure/i)
-    expect(syncC._b_0).toBe('100' + '0'.repeat(397))
+    // Device A rolled back cleanly (and Phase 2 settings_v2 / known_sync_commit was NEVER even written!)
+    expect(syncC._b_0).toBe(initialBucket)
     expect(syncC._u_0).toEqual(['customunindexed'])
-    expect(syncC[StorageKey.known_sync_ops]).toEqual([{ w: 'apple', s: 'k', t: 100 }])
+    expect(syncC[StorageKey.known_sync_ops]).toEqual([{ w: 'apple', s: 'k', t: 100, tx: 'tx_prev' }])
+    expect(syncC[StorageKey.known_sync_commit]).toEqual(prevCommit)
     expect(syncC[StorageKey.knwon_update_timestamp]).toBe(100)
-    expect(syncC[StorageKey.settings_v2].markStyle).toBe('none')
-    expect(syncC[StorageKey.settings_update_timestamp]).toBe(100)
+    expect(syncC[StorageKey.settings_v2].data.markStyle).toBe('none')
     expect(localC[StorageKey.openai_api_key]).toBeUndefined()
+
+    // Now replay Device A's leaked Phase 1 AND rollback on a separate Device B
+    expect(replicatedPhase1).not.toBeNull()
+    expect(StorageKey.known_sync_commit in replicatedPhase1!).toBe(false)
+    expect(StorageKey.settings_v2 in replicatedPhase1!).toBe(false)
+
+    clearExpectedProjectionSignatures()
+    const { localStore: devBLocal, syncStore: devBSync } = createMockChromeStorage(
+      { [StorageKey.dict]: dict, [StorageKey.known_mutations]: { apple: { state: 'known', timestamp: 100 } } },
+      {
+        migrated_to_bitmap: true,
+        _b_0: replicatedPhase1!._b_0,
+        [StorageKey.known_sync_ops]: replicatedPhase1![StorageKey.known_sync_ops],
+        [StorageKey.known_sync_commit]: prevCommit,
+        [StorageKey.knwon_update_timestamp]: 100
+      }
+    )
+    // Device B receives leaked uncommitted Phase 1
+    await reconcileSyncKnownChanges(
+      {
+        _b_0: { oldValue: initialBucket, newValue: replicatedPhase1!._b_0 },
+        [StorageKey.known_sync_ops]: {
+          oldValue: [{ w: 'apple', s: 'k', t: 100, tx: 'tx_prev' }],
+          newValue: replicatedPhase1![StorageKey.known_sync_ops]
+        }
+      },
+      dict,
+      100
+    )
+    // Uncommitted ops MUST NOT enter Device B's known_mutations!
+    expect(devBLocal[StorageKey.known_mutations]).toEqual({ apple: { state: 'known', timestamp: 100 } })
+
+    // Device B receives Device A's rollback -> pending flips cancel out completely!
+    devBSync._b_0 = initialBucket
+    devBSync[StorageKey.known_sync_ops] = [{ w: 'apple', s: 'k', t: 100, tx: 'tx_prev' }]
+    await reconcileSyncKnownChanges(
+      {
+        _b_0: { oldValue: replicatedPhase1!._b_0, newValue: initialBucket },
+        [StorageKey.known_sync_ops]: {
+          oldValue: replicatedPhase1![StorageKey.known_sync_ops],
+          newValue: [{ w: 'apple', s: 'k', t: 100, tx: 'tx_prev' }]
+        }
+      },
+      dict,
+      100
+    )
+    expect(devBLocal[StorageKey.known_mutations]).toEqual({ apple: { state: 'known', timestamp: 100 } })
+    expect(devBLocal[StorageKey.pending_sync_flips]).toEqual({})
   })
 
   it('preserves prior unknown mutations and max-merges context tombstones when restoring an unrelated backup', async () => {
@@ -1068,7 +1278,7 @@ describe('strict backup validation, centralized restore & Google Drive gating', 
 
     // Step 2: While remote file is downloading, user edits settings locally at t=300
     await applySettingsPatchInBackground({ showCnTrans: false }, 300)
-    expect(syncStore[StorageKey.settings_v2].showCnTrans).toBe(false)
+    expect(syncStore[StorageKey.settings_v2].data.showCnTrans).toBe(false)
 
     // Step 3: Remote cloud backup from t=200 arrives with older showCnTrans=true -> MUST NOT overwrite t=300
     const merged = await getMergedData(staleAppData, {
@@ -1081,7 +1291,7 @@ describe('strict backup validation, centralized restore & Google Drive gating', 
     })
 
     expect(merged.settings.showCnTrans).toBe(false)
-    expect(syncStore[StorageKey.settings_v2].showCnTrans).toBe(false)
+    expect(syncStore[StorageKey.settings_v2].data.showCnTrans).toBe(false)
   })
 
   it('gates Google Drive sync on explicit local enabled state', async () => {
