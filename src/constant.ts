@@ -67,6 +67,7 @@ export enum StorageKey {
   'openai_pending_proxy' = 'openai_pending_proxy',
   'gdrive_sync_enabled' = 'gdrive_sync_enabled',
   'known_mutations' = 'known_mutations',
+  'known_sync_ops' = 'known_sync_ops',
   'context_tombstones' = 'context_tombstones',
   'unindexed_known' = 'unindexed_known'
 }

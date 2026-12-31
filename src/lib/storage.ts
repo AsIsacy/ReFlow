@@ -32,6 +32,16 @@ export function runStorageOperation<T>(task: () => Promise<T>): Promise<T> {
   return next
 }
 
+const REMOVED_SENTINEL = '__REFLOW_SYNC_REMOVED__'
+const SYNC_OPS_MAX_BYTES = 6000
+
+type SyncWordOp = {
+  w: string
+  s: 'k' | 'u'
+  t: number
+  p?: 1
+}
+
 /**
  * Tracks sync key values just written by local projection/restore/migration operations so
  * `reconcileSyncKnownChanges` does not misclassify our own projection writeback as a fresh
@@ -39,14 +49,18 @@ export function runStorageOperation<T>(task: () => Promise<T>): Promise<T> {
  */
 const expectedProjectionSignatures = new Map<string, string>()
 
+function encodeProjectionSignature(value: unknown): string {
+  return value === undefined ? REMOVED_SENTINEL : JSON.stringify(value)
+}
+
 function recordProjectionWrite(key: string, value: unknown) {
-  expectedProjectionSignatures.set(key, JSON.stringify(value))
+  expectedProjectionSignatures.set(key, encodeProjectionSignature(value))
 }
 
 function consumeMatchingProjectionWrite(key: string, newValue: unknown): boolean {
   const expected = expectedProjectionSignatures.get(key)
   if (expected === undefined) return false
-  if (expected === JSON.stringify(newValue)) {
+  if (expected === encodeProjectionSignature(newValue)) {
     expectedProjectionSignatures.delete(key)
     return true
   }
@@ -55,6 +69,30 @@ function consumeMatchingProjectionWrite(key: string, newValue: unknown): boolean
 
 export function clearExpectedProjectionSignatures() {
   expectedProjectionSignatures.clear()
+}
+
+function trimSyncOpsToBudget(ops: SyncWordOp[]): SyncWordOp[] {
+  // Keep latest entry per word, ordered newest-first, capped below Chrome Sync's 8KB item quota
+  const byWord = new Map<string, SyncWordOp>()
+  for (const op of ops) {
+    if (!op || typeof op.w !== 'string' || !op.w || (op.s !== 'k' && op.s !== 'u') || typeof op.t !== 'number') {
+      continue
+    }
+    const prev = byWord.get(op.w)
+    if (!prev || op.t > prev.t || (op.t === prev.t && op.s === 'u')) {
+      byWord.set(op.w, op)
+    }
+  }
+  const sorted = Array.from(byWord.values()).sort((a, b) => b.t - a.t)
+  const kept: SyncWordOp[] = []
+  let bytes = 2 // "[]"
+  for (const op of sorted) {
+    const entryBytes = utf8ByteLength(JSON.stringify(op)) + (kept.length > 0 ? 1 : 0)
+    if (bytes + entryBytes > SYNC_OPS_MAX_BYTES) break
+    kept.push(op)
+    bytes += entryBytes
+  }
+  return kept
 }
 
 function indexBitmap2Words(bucketIndex: number, bitmap: string, indexedWords: string[]) {
@@ -308,13 +346,16 @@ export async function patchKnownWordsInSync(
   wordChanges: Record<string, 'known' | 'unknown'>,
   dict: WordInfoMap,
   updateTime?: number,
-  options: { isProjection?: boolean } = {}
+  options: { isProjection?: boolean; wordTimestamps?: Record<string, number> } = {}
 ): Promise<boolean> {
   const bucketOps = new Map<BucketIndex, Array<{ itemIndex: number; bit: '0' | '1' }>>()
   const unindexedOps = new Map<string, 'known' | 'unknown'>()
+  const normalizedChangeEntries: Array<{ word: string; state: 'known' | 'unknown' }> = []
 
   for (const [rawWord, state] of Object.entries(wordChanges)) {
     const origin = dict[rawWord]?.o ?? rawWord
+    if (!origin) continue
+    normalizedChangeEntries.push({ word: origin, state })
     const index = dict[origin]?.i
     if (index !== undefined) {
       const bucket = `${BUCKET_PREFIX}${Math.floor(index / BUCKET_SIZE)}` as BucketIndex
@@ -325,7 +366,7 @@ export async function patchKnownWordsInSync(
         bucketOps.set(bucket, ops)
       }
       ops.push({ itemIndex, bit: state === 'known' ? '1' : '0' })
-    } else if (origin) {
+    } else {
       unindexedOps.set(origin, state)
     }
   }
@@ -390,6 +431,26 @@ export async function patchKnownWordsInSync(
   const hasRemovals = toSyncRemove.length > 0
   if (!hasWrites && !hasRemovals) return false
 
+  // Propagate per-word timestamps & source via `known_sync_ops` so other Chrome devices never
+  // infer a word's version from the shared global `knwon_update_timestamp`.
+  const existingOpsRaw = await getSyncValue(StorageKey.known_sync_ops)
+  const existingOps: SyncWordOp[] = Array.isArray(existingOpsRaw) ? existingOpsRaw : []
+  const newOps: SyncWordOp[] = []
+  for (const { word, state } of normalizedChangeEntries) {
+    const wordTs = options.wordTimestamps?.[word] ?? updateTime
+    if (wordTs !== undefined && Number.isFinite(wordTs)) {
+      newOps.push({
+        w: word,
+        s: state === 'known' ? 'k' : 'u',
+        t: wordTs,
+        ...(options.isProjection ? { p: 1 } : {})
+      })
+    }
+  }
+  if (newOps.length > 0) {
+    toSyncWrite[StorageKey.known_sync_ops] = trimSyncOpsToBudget([...existingOps, ...newOps])
+  }
+
   if (options.isProjection) {
     for (const [k, v] of Object.entries(toSyncWrite)) {
       recordProjectionWrite(k, v)
@@ -419,7 +480,7 @@ export async function syncUpKnowns(
   words: string[],
   knownsInMemory: WordMap,
   updateTime: number = Date.now(),
-  options: { isProjection?: boolean } = {}
+  options: { isProjection?: boolean; wordTimestamps?: Record<string, number> } = {}
 ) {
   const dict = (await getLocalValue(StorageKey.dict)) as WordInfoMap | undefined
   if (!dict || Object.keys(dict).length === 0) {
@@ -463,6 +524,10 @@ export async function reconcileSyncKnownChanges(
   loadedDict?: WordInfoMap,
   fallbackTimestamp: number = Date.now()
 ): Promise<WordMutationLog | null> {
+  if (changes[StorageKey.known_sync_ops]) {
+    consumeMatchingProjectionWrite(StorageKey.known_sync_ops, changes[StorageKey.known_sync_ops].newValue)
+  }
+
   const bucketEntries = Object.entries(changes).filter(([key, change]) => {
     if (!key.startsWith(BUCKET_PREFIX)) return false
     return !consumeMatchingProjectionWrite(key, change.newValue)
@@ -472,9 +537,26 @@ export async function reconcileSyncKnownChanges(
     return !consumeMatchingProjectionWrite(key, change.newValue)
   })
 
-  if (bucketEntries.length === 0 && unindexedEntries.length === 0) return null
+  if (bucketEntries.length === 0 && unindexedEntries.length === 0 && !changes[StorageKey.known_sync_ops]) {
+    return null
+  }
 
-  const syncTs =
+  // Read per-word sync op log first so receiving devices apply each word's exact timestamp
+  // instead of inferring it from the shared global `knwon_update_timestamp`.
+  const syncOpsRaw =
+    changes[StorageKey.known_sync_ops]?.newValue ?? (await getSyncValue(StorageKey.known_sync_ops))
+  const opByWord = new Map<string, SyncWordOp>()
+  if (Array.isArray(syncOpsRaw)) {
+    for (const op of syncOpsRaw as SyncWordOp[]) {
+      if (!op || typeof op.w !== 'string' || (op.s !== 'k' && op.s !== 'u') || typeof op.t !== 'number') continue
+      const prev = opByWord.get(op.w)
+      if (!prev || op.t > prev.t || (op.t === prev.t && op.s === 'u')) {
+        opByWord.set(op.w, op)
+      }
+    }
+  }
+
+  const fallbackSyncTs =
     typeof changes[StorageKey.knwon_update_timestamp]?.newValue === 'number'
       ? changes[StorageKey.knwon_update_timestamp].newValue
       : ((await getSyncValue(StorageKey.knwon_update_timestamp)) ?? fallbackTimestamp)
@@ -484,9 +566,13 @@ export async function reconcileSyncKnownChanges(
   let mutated = false
 
   const applyFlip = (word: string, state: 'known' | 'unknown') => {
+    const exactOp = opByWord.get(word)
+    // Prefer the exact per-word timestamp carried in known_sync_ops; only fall back to
+    // shared timestamp when communicating with an older client that does not emit known_sync_ops.
+    const wordTs = exactOp && (exactOp.s === (state === 'known' ? 'k' : 'u')) ? exactOp.t : fallbackSyncTs
     const prev = updated[word]
-    if (!prev || syncTs > prev.timestamp || (syncTs === prev.timestamp && prev.state !== state)) {
-      updated[word] = { state, timestamp: syncTs }
+    if (!prev || wordTs > prev.timestamp || (wordTs === prev.timestamp && state === 'unknown' && prev.state !== 'unknown')) {
+      updated[word] = { state, timestamp: wordTs }
       mutated = true
     }
   }
@@ -517,25 +603,50 @@ export async function reconcileSyncKnownChanges(
   }
 
   if (unindexedEntries.length > 0) {
-    const oldSet = new Set<string>()
-    const newSet = new Set<string>()
+    // Reconcile against the FULL live set of unindexed words across all shards + legacy single key
+    // so shard reshuffling or migrating single-key -> _u_* never produces false deletions.
+    const liveRecord = (await chrome.storage.sync.get([
+      ...UNINDEXED_SHARD_KEYS,
+      StorageKey.unindexed_known
+    ])) as Record<string, any>
+    const liveUnindexedSet = new Set(collectUnindexedWordsFromRecord(liveRecord))
+
+    const candidateOld = new Set<string>()
+    const candidateNew = new Set<string>()
     for (const [, change] of unindexedEntries) {
       if (Array.isArray(change.oldValue)) {
         for (const w of change.oldValue) {
-          if (typeof w === 'string' && w) oldSet.add(w)
+          if (typeof w === 'string' && w) candidateOld.add(w)
         }
       }
       if (Array.isArray(change.newValue)) {
         for (const w of change.newValue) {
-          if (typeof w === 'string' && w) newSet.add(w)
+          if (typeof w === 'string' && w) candidateNew.add(w)
         }
       }
     }
-    for (const w of newSet) {
-      if (!oldSet.has(w)) applyFlip(w, 'known')
+
+    for (const w of candidateNew) {
+      if (liveUnindexedSet.has(w) && !candidateOld.has(w)) {
+        applyFlip(w, 'known')
+      }
     }
-    for (const w of oldSet) {
-      if (!newSet.has(w)) applyFlip(w, 'unknown')
+    for (const w of candidateOld) {
+      if (!liveUnindexedSet.has(w)) {
+        applyFlip(w, 'unknown')
+      }
+    }
+  }
+
+  // Also absorb any exact per-word ops that arrived in known_sync_ops directly
+  if (changes[StorageKey.known_sync_ops]) {
+    for (const op of opByWord.values()) {
+      const state: 'known' | 'unknown' = op.s === 'k' ? 'known' : 'unknown'
+      const prev = updated[op.w]
+      if (!prev || op.t > prev.timestamp || (op.t === prev.timestamp && state === 'unknown' && prev.state !== 'unknown')) {
+        updated[op.w] = { state, timestamp: op.t }
+        mutated = true
+      }
     }
   }
 
@@ -628,13 +739,17 @@ export async function mergeKnowns(
   }
 
   if (diffWords.length > 0) {
-    // Use the real historical mutation timestamp (never forge Date.now() for imported older entries)
-    const maxDiffMutationTs = diffWords.reduce((max, w) => {
-      const ts = mergedMutations[w]?.timestamp ?? 0
-      return ts > max ? ts : max
-    }, 0)
+    // Pass exact per-word mutation timestamps so receiving Chrome devices never infer versions
+    // from the shared global timestamp.
+    const wordTimestamps: Record<string, number> = {}
+    let maxDiffMutationTs = 0
+    for (const w of diffWords) {
+      const ts = mergedMutations[w]?.timestamp ?? gDriveUpdateTime
+      wordTimestamps[w] = ts
+      if (ts > maxDiffMutationTs) maxDiffMutationTs = ts
+    }
     const projectionTs = Math.max(syncUpdateTime, maxDiffMutationTs || gDriveUpdateTime)
-    await syncUpKnowns(diffWords, mergedOriginKnowns, projectionTs, { isProjection: true })
+    await syncUpKnowns(diffWords, mergedOriginKnowns, projectionTs, { isProjection: true, wordTimestamps })
     return [mergedOriginKnowns, projectionTs, mergedMutations] as const
   }
 

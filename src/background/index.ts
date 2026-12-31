@@ -491,6 +491,7 @@ chrome.storage.onChanged.addListener(async (changes, namespace) => {
   if (
     namespace === 'sync' &&
     (changes[StorageKey.knwon_update_timestamp] ||
+      changes[StorageKey.known_sync_ops] ||
       changes[StorageKey.unindexed_known] ||
       Object.keys(changes).some(k => k.startsWith(BUCKET_PREFIX) || k.startsWith(UNINDEXED_SHARD_PREFIX)))
   ) {

@@ -1,13 +1,15 @@
-import { StorageKey, WordMap, ContextMap, WordMutationLog, ContextTombstoneMap, Levels } from '../../constant'
+import { StorageKey, WordMap, WordInfoMap, ContextMap, WordMutationLog, ContextTombstoneMap, Levels } from '../../constant'
 import {
   mergeKnowns,
   mergeContexts,
   cleanupContexts,
   getAllKnownSync,
+  getAllContextIds,
   getLocalValue,
   runStorageOperation,
   sanitizeContextsForExport,
   sanitizeTombstones,
+  shardUnindexedWords,
   syncUpKnowns
 } from '../storage'
 import {
@@ -236,9 +238,12 @@ export function validateBackupData(raw: unknown): BackupData {
 
 /**
  * Authoritative background manual backup restore (full replacement semantics).
- * Validates the complete JSON before any write, serializes credential/settings updates
- * and storage bitmap/context/mutation updates through the single background queues so
- * snapshots, bitmaps, and mutation logs remain strictly consistent.
+ * 1. Validates complete JSON, normalizes words via loaded dictionary, and preflights
+ *    unindexed shard capacity BEFORE mutating any credentials, settings, or storage.
+ * 2. Writes known-word bitmaps/shards first (most quota-sensitive), then commits contexts
+ *    with tombstones for all replaced local contexts (and aliases) so subsequent cloud sync
+ *    never resurrects replaced data, and finally updates settings & legacy local API key
+ *    with rollback on failure.
  */
 export async function restoreBackupInBackground(rawJson: string): Promise<WordMap> {
   if (typeof rawJson !== 'string') {
@@ -246,58 +251,150 @@ export async function restoreBackupInBackground(rawJson: string): Promise<WordMa
   }
   const parsed = JSON.parse(rawJson)
   const backup = validateBackupData(parsed)
-  const restoreTime = Date.now()
+
+  const dict = (await getLocalValue(StorageKey.dict)) as WordInfoMap | undefined
+  if (!dict || Object.keys(dict).length === 0) {
+    throw new Error('Dictionary is not ready yet; cannot restore backup.')
+  }
+
+  // Normalize restored known words by dictionary lemma & preflight unindexed shard bounds before ANY write
+  const targetKnown: WordMap = {}
+  const targetUnindexed: string[] = []
+  for (const rawWord of Object.keys(backup[StorageKey.known] ?? {})) {
+    const origin = dict[rawWord]?.o ?? rawWord
+    if (!origin) continue
+    targetKnown[origin] = 'o'
+    if (dict[origin]?.i === undefined) {
+      targetUnindexed.push(origin)
+    }
+  }
+  shardUnindexedWords(targetUnindexed)
 
   const legacyKey =
     typeof (backup[StorageKey.settings] as any)?.openai?.apiKey === 'string'
       ? (backup[StorageKey.settings] as any).openai.apiKey.trim()
       : ''
-  if (legacyKey) {
-    await applyOpenAICredentialsUpdate({ apiKey: legacyKey, onlyIfEmpty: true })
-  }
-
-  await replaceSettingsInBackground(backup[StorageKey.settings] ?? {}, restoreTime)
 
   return runStorageOperation(async () => {
-    const currentKnown = await getAllKnownSync()
-    const targetKnown: WordMap = {}
-    for (const word of Object.keys(backup[StorageKey.known] ?? {})) {
-      targetKnown[word] = 'o'
+    const restoreTime = Date.now()
+    const currentKnownRaw = await getAllKnownSync(dict)
+    const currentKnown: WordMap = {}
+    for (const rawWord of Object.keys(currentKnownRaw)) {
+      const origin = dict[rawWord]?.o ?? rawWord
+      if (origin) currentKnown[origin] = 'o'
     }
+
+    const prevLocal = await chrome.storage.local.get([
+      StorageKey.context,
+      StorageKey.context_tombstones,
+      StorageKey.known_mutations,
+      StorageKey.context_update_timestamp
+    ])
+    const prevContexts: ContextMap = prevLocal[StorageKey.context] ?? {}
+    const prevTombstones: ContextTombstoneMap = sanitizeTombstones(prevLocal[StorageKey.context_tombstones])
 
     const diffWords = Array.from(new Set([...Object.keys(currentKnown), ...Object.keys(targetKnown)])).filter(
       w => (w in currentKnown) !== (w in targetKnown)
     )
 
-    // Build consistent mutation log matching the restored snapshot (preserving historical entries where consistent)
+    // Authoritative mutation timestamps for full replacement: every restored word & removed word
+    // gets >= restoreTime so subsequent automatic cloud sync respects the user's explicit restore.
     const nextMutations: WordMutationLog = {}
-    const importedMutations = backup[StorageKey.known_mutations] ?? {}
-    for (const [word, entry] of Object.entries(importedMutations)) {
-      const shouldBeKnown = word in targetKnown
-      if ((shouldBeKnown && entry.state === 'known') || (!shouldBeKnown && entry.state === 'unknown')) {
-        nextMutations[word] = { state: entry.state, timestamp: entry.timestamp }
+    const wordTimestamps: Record<string, number> = {}
+    for (const word of Object.keys(targetKnown)) {
+      const importedTs = backup[StorageKey.known_mutations]?.[word]?.timestamp ?? 0
+      const ts = Math.max(restoreTime, importedTs)
+      nextMutations[word] = { state: 'known', timestamp: ts }
+      wordTimestamps[word] = ts
+    }
+    for (const word of Object.keys(currentKnown)) {
+      if (!(word in targetKnown)) {
+        nextMutations[word] = { state: 'unknown', timestamp: restoreTime }
+        wordTimestamps[word] = restoreTime
       }
     }
-    for (const word of diffWords) {
-      const state: 'known' | 'unknown' = word in targetKnown ? 'known' : 'unknown'
-      if (!nextMutations[word] || nextMutations[word].state !== state) {
-        nextMutations[word] = { state, timestamp: restoreTime }
+    for (const [rawWord, entry] of Object.entries(backup[StorageKey.known_mutations] ?? {})) {
+      const origin = dict[rawWord]?.o ?? rawWord
+      if (!origin || origin in nextMutations) continue
+      if (entry.state === 'unknown') {
+        nextMutations[origin] = { state: 'unknown', timestamp: entry.timestamp }
       }
     }
 
+    // Prepare restored contexts (bump updatedAt >= restoreTime) & tombstone every replaced local context + aliases
+    const rawRestoredContexts = sanitizeContextsForExport(cleanupContexts(backup[StorageKey.context] ?? {}, targetKnown))
+    const restoredContextIds = new Set<string>()
+    const nextContexts: ContextMap = {}
+    for (const [rawWord, list] of Object.entries(rawRestoredContexts)) {
+      const origin = dict[rawWord]?.o ?? rawWord
+      if (!origin || origin in targetKnown) continue
+      const stamped = list.map(item => {
+        for (const id of getAllContextIds(item)) {
+          restoredContextIds.add(id)
+        }
+        return {
+          ...item,
+          word: origin,
+          updatedAt: Math.max(item.updatedAt ?? item.timestamp, restoreTime)
+        }
+      })
+      if (stamped.length > 0) {
+        nextContexts[origin] = [...(nextContexts[origin] ?? []), ...stamped]
+      }
+    }
+
+    const nextTombstones: ContextTombstoneMap = {
+      ...prevTombstones,
+      ...sanitizeTombstones(backup[StorageKey.context_tombstones])
+    }
+    for (const list of Object.values(prevContexts)) {
+      if (!Array.isArray(list)) continue
+      for (const item of list) {
+        const ids = getAllContextIds(item)
+        if (!ids.some(id => restoredContextIds.has(id))) {
+          for (const id of ids) {
+            nextTombstones[id] = Math.max(nextTombstones[id] ?? 0, restoreTime)
+          }
+        }
+      }
+    }
+
+    // Step 1: Commit known-word bitmaps/shards FIRST (most likely to fail on sync quota)
     if (diffWords.length > 0) {
-      await syncUpKnowns(diffWords, targetKnown, restoreTime, { isProjection: true })
+      await syncUpKnowns(diffWords, targetKnown, restoreTime, { isProjection: true, wordTimestamps })
     }
 
-    const cleanContexts = sanitizeContextsForExport(cleanupContexts(backup[StorageKey.context] ?? {}, targetKnown))
-    const cleanTombstones = sanitizeTombstones(backup[StorageKey.context_tombstones])
+    try {
+      // Step 2: Commit local contexts, tombstones & mutation log
+      await chrome.storage.local.set({
+        [StorageKey.context]: nextContexts,
+        [StorageKey.context_tombstones]: nextTombstones,
+        [StorageKey.known_mutations]: nextMutations,
+        [StorageKey.context_update_timestamp]: restoreTime
+      })
 
-    await chrome.storage.local.set({
-      [StorageKey.context]: cleanContexts,
-      [StorageKey.context_tombstones]: cleanTombstones,
-      [StorageKey.known_mutations]: nextMutations,
-      [StorageKey.context_update_timestamp]: restoreTime
-    })
+      // Step 3: Commit settings & optional legacy local API key
+      await replaceSettingsInBackground(backup[StorageKey.settings] ?? {}, restoreTime)
+      if (legacyKey) {
+        await applyOpenAICredentialsUpdate({ apiKey: legacyKey, onlyIfEmpty: true })
+      }
+    } catch (err) {
+      // Roll back bitmaps and local state if downstream settings/local commit fails
+      try {
+        if (diffWords.length > 0) {
+          await syncUpKnowns(diffWords, currentKnown, restoreTime, { isProjection: true })
+        }
+        await chrome.storage.local.set({
+          [StorageKey.context]: prevContexts,
+          [StorageKey.context_tombstones]: prevTombstones,
+          [StorageKey.known_mutations]: prevLocal[StorageKey.known_mutations] ?? {},
+          [StorageKey.context_update_timestamp]: prevLocal[StorageKey.context_update_timestamp] ?? 0
+        })
+      } catch (rollbackErr) {
+        console.error('[backup] rollback failed after restore error:', rollbackErr)
+      }
+      throw err
+    }
 
     return targetKnown
   })
