@@ -1,5 +1,6 @@
 import { createSignal, onCleanup, onMount, Show } from 'solid-js'
-import { StorageKey } from '../constant'
+import { sendMessage } from 'webext-bridge/options'
+import { Messages, StorageKey } from '../constant'
 import { downloadAsJsonFile, resotreSettings } from '../lib'
 import {
   getGithubToken as getGithubTokenFromStorage,
@@ -7,9 +8,9 @@ import {
   getGithubGistId as getGithubGistIdFromStorage,
   setGithubGistId as setGithubGistIdToStorage
 } from '../lib/settings'
-import { syncUpKnowns, getLocalValue, getSyncValue } from '../lib/storage'
+import { syncUpKnowns, getLocalValue, getSyncValue, sanitizeContextsForExport, sanitizeTombstones } from '../lib/storage'
 import { Note } from './note'
-import { syncWithDrive, getBackupData, syncWithGist, validateBackupData } from '../lib/backup/sync'
+import { getBackupData, validateBackupData } from '../lib/backup/sync'
 import { formatTime } from '../lib/utils'
 import { isMobile, isValidAuthToken } from '../lib/backup/drive'
 
@@ -163,13 +164,21 @@ export const Backup = () => {
     const json = validateBackupData(JSON.parse(data))
     const updateTime = Date.now()
 
+    const legacyKey =
+      typeof (json[StorageKey.settings] as any)?.openai?.apiKey === 'string'
+        ? (json[StorageKey.settings] as any).openai.apiKey.trim()
+        : ''
+    if (legacyKey) {
+      await sendMessage(Messages.set_openai_credentials, { apiKey: legacyKey, onlyIfEmpty: true }, 'background')
+    }
+
     await resotreSettings(json[StorageKey.settings])
     await syncUpKnowns(Object.keys(json[StorageKey.known] ?? {}), json[StorageKey.known], updateTime)
     await chrome.storage.local.set({
-      [StorageKey.context]: json[StorageKey.context] ?? {},
+      [StorageKey.context]: sanitizeContextsForExport(json[StorageKey.context] ?? {}),
       [StorageKey.context_update_timestamp]: updateTime,
       [StorageKey.known_mutations]: json[StorageKey.known_mutations] ?? {},
-      [StorageKey.context_tombstones]: json[StorageKey.context_tombstones] ?? {}
+      [StorageKey.context_tombstones]: sanitizeTombstones(json[StorageKey.context_tombstones])
     })
   }
 
@@ -184,8 +193,11 @@ export const Backup = () => {
     if (syning()) return
     setSyning(true)
     try {
-      const latestSyncTime = await syncWithDrive(true)
-      setLatestSyncTime(latestSyncTime)
+      const res = await sendMessage(Messages.sync_drive, { interactive: true }, 'background')
+      if (!res.ok) {
+        throw new Error(res.error)
+      }
+      setLatestSyncTime(res.time)
       setSyncFailedMessage('')
       setSyning(false)
       toastS('sync success')
@@ -206,8 +218,11 @@ export const Backup = () => {
     }
     setGithubSyning(true)
     try {
-      const latestSyncTime = await syncWithGist(token, gistId)
-      setLatestGistSyncTime(latestSyncTime)
+      const res = await sendMessage(Messages.sync_gist, { token, gistId }, 'background')
+      if (!res.ok) {
+        throw new Error(res.error)
+      }
+      setLatestGistSyncTime(res.time)
       setGistSyncFailedMessage('')
       toastS('sync success')
     } catch (e: any) {

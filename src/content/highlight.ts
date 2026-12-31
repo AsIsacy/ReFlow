@@ -30,7 +30,9 @@ let highlightContainerMapKeys = new Set<Node>()
 let domObserver: MutationObserver | null = null
 let bgMessageListener: ((msg: any) => void) | null = null
 let isEnabled = false
-let highlightGeneration = 0
+let lifecycleGeneration = 0
+let renderGeneration = 0
+let activeInitPromise: Promise<boolean> | null = null
 let resizeListener: (() => void) | null = null
 
 export const [zenExcludeWords, setZenExcludeWords] = createSignal<string[]>([])
@@ -126,21 +128,26 @@ export function addContext(word: string, text: string) {
   sendMessage(Messages.add_context, { word: originFormWord, context }, 'background')
 }
 
-function _addOrUpdateContext(context: WordContext, isAdd: boolean) {
+function _addOrUpdateContext(context: WordContext, isAdd: boolean, oldText?: string) {
   const word = context.word
-  const index = (contexts[word] ?? []).findIndex(c => c.text === context.text)
+  const existingList = contexts[word] ?? []
+  const index = existingList.findIndex(c => {
+    if (context.id && c.id && c.id === context.id) return true
+    if (!isAdd && oldText !== undefined && c.text === oldText) return true
+    return c.text === context.text
+  })
 
   if (isAdd) {
     if (index === -1) {
-      contexts[word] = [...(contexts[word] ?? []), context]
+      contexts[word] = [...existingList, context]
     }
-  } else {
-    if (index > -1) {
-      contexts[word].splice(index, 1, context)
-    }
+  } else if (index > -1) {
+    const updated = [...existingList]
+    updated.splice(index, 1, context)
+    contexts[word] = updated
   }
 
-  setWordContexts([...contexts[word]])
+  setWordContexts([...(contexts[word] ?? [])])
   unknownHL.forEach(range => {
     const rangeWord = getRangeWord(range)
     if (isOriginFormSame(rangeWord, word)) {
@@ -160,9 +167,12 @@ export function deleteContext(context: WordContext) {
 
 function _deleteContext(context: WordContext) {
   const word = getOriginForm(context.word)
-  const index = (contexts[word] ?? []).findIndex(c => c.text === context.text)
+  const existingList = contexts[word] ?? []
+  const index = existingList.findIndex(c => (context.id && c.id === context.id) || c.text === context.text)
   if (index > -1) {
-    contexts[word].splice(index, 1)
+    const updated = [...existingList]
+    updated.splice(index, 1)
+    contexts[word] = updated
 
     setWordContexts([...contexts[word]])
     if (contexts[word].length === 0) {
@@ -295,6 +305,30 @@ type TransObject = {
 
 let transObjects: TransObject[] = []
 const transAppearCache = new Set<string>()
+const transNodeMap = new Map<string, Set<HTMLElement>>()
+
+function trackTransNode(word: string, node: HTMLElement) {
+  let set = transNodeMap.get(word)
+  if (!set) {
+    set = new Set()
+    transNodeMap.set(word, set)
+  }
+  set.add(node)
+}
+
+function pruneDisconnectedTransNodes() {
+  for (const [word, nodes] of Array.from(transNodeMap.entries())) {
+    for (const node of Array.from(nodes)) {
+      if (!node.isConnected) {
+        nodes.delete(node)
+      }
+    }
+    if (nodes.size === 0) {
+      transNodeMap.delete(word)
+      transAppearCache.delete(word)
+    }
+  }
+}
 
 function hasAdjacentTransNode(textNode: Text, offset: number): boolean {
   return offset === textNode.data.length && textNode.nextSibling?.nodeName === 'W-MARK-T'
@@ -395,6 +429,8 @@ function cleanupDisconnectedHighlights() {
     }
     return true
   })
+
+  pruneDisconnectedTransNodes()
 }
 
 function getVerticalRootMarginPx() {
@@ -441,6 +477,7 @@ function createIntersectionObserver() {
             transNode.dataset.trans = `(${trans})`
             transNode.dataset.word = word
             range.insertNode(transNode)
+            trackTransNode(word, transNode)
             range.detach()
             obj.inserted = true
           })
@@ -605,19 +642,22 @@ function buildOriginToFormsIndex(wordDict: WordInfoMap) {
   return index
 }
 
-async function readStorageAndHighlight(gen: number): Promise<boolean> {
+async function readStorageAndHighlight(lifeGen: number, renGen: number): Promise<boolean> {
   const result = await chrome.storage.local.get(['dict', StorageKey.context])
-  if (gen !== highlightGeneration || !isEnabled) return false
+  if (lifeGen !== lifecycleGeneration || !isEnabled) return false
 
   fullDict = result.dict || (await waitForDictPrepare())
-  if (gen !== highlightGeneration || !isEnabled) return false
+  if (lifeGen !== lifecycleGeneration || !isEnabled) return false
 
   originToFormsMap = buildOriginToFormsIndex(fullDict)
   dict = await getSelectedDicts(fullDict)
-  if (gen !== highlightGeneration || !isEnabled) return false
+  if (lifeGen !== lifecycleGeneration || !isEnabled) return false
 
   wordsKnown = await getAllKnownSync()
-  if (gen !== highlightGeneration || !isEnabled) return false
+  if (lifeGen !== lifecycleGeneration || !isEnabled) return false
+
+  // If a newer render refresh superseded this one while still enabled, skip stale DOM paint
+  if (renGen !== renderGeneration) return true
 
   contexts = result[StorageKey.context] || {}
   highlight(document.body)
@@ -644,6 +684,30 @@ function observeDomChange() {
         }
       }
       if (mutation.type === 'childList') {
+        if (mutation.removedNodes.length > 0) {
+          hasRemovedNodes = true
+          let oldWhRoot: HTMLElement | undefined
+          mutation.removedNodes.forEach(node => {
+            if (node.nodeName === 'WH-ROOT') {
+              oldWhRoot = node as HTMLElement
+            }
+          })
+
+          // for some sites like calibre reader server
+          // it uses `document.body.innerHTML` when page changes between book thumb and book contents
+          // which will cause word-hunter card node removed
+          // we need to clone the removed wh-root node and append to body, to make card work again
+          if (oldWhRoot) {
+            const whRoot = oldWhRoot.cloneNode(true)
+            oldWhRoot.remove()
+            document.body.appendChild(whRoot)
+          }
+          // Prune disconnected highlights & translation cache BEFORE highlighting newly added nodes
+          // so replacing a connected paragraph's textContent re-annotates repeated words immediately.
+          cleanupDisconnectedHighlights()
+          hasRemovedNodes = false
+        }
+
         mutation.addedNodes.forEach(node => {
           if (!node.isConnected || !node.parentNode?.isConnected) {
             return false
@@ -663,27 +727,6 @@ function observeDomChange() {
             highlight(node)
           }
         })
-
-        // when remove node, remove highlight range
-        if (mutation.removedNodes.length > 0) {
-          hasRemovedNodes = true
-          let oldWhRoot: HTMLElement | undefined
-          mutation.removedNodes.forEach(node => {
-            if (node.nodeName === 'WH-ROOT') {
-              oldWhRoot = node as HTMLElement
-            }
-          })
-
-          // for some sites like calibre reader server
-          // it uses `document.body.innerHTML` when page changes between book thumb and book contents
-          // which will cause word-hunter card node removed
-          // we need to clone the removed wh-root node and append to body, to make card work again
-          if (oldWhRoot) {
-            const whRoot = oldWhRoot.cloneNode(true)
-            oldWhRoot.remove()
-            document.body.appendChild(whRoot)
-          }
-        }
       }
     })
     if (hasRemovedNodes) {
@@ -728,17 +771,36 @@ function getPageStatistics() {
 // this function expose to be called in popup page
 window.__getPageStatistics = getPageStatistics
 
+function ensureListenersAttached() {
+  if (!domObserver) {
+    observeDomChange()
+  }
+  if (!bgMessageListener) {
+    listenBackgroundMessage()
+  }
+  if (!resizeListener) {
+    resizeListener = debounce(rebuildIntersectionObserver, 250)
+    window.addEventListener('resize', resizeListener)
+  }
+}
+
 window.__updateDicts = () => {
   if (!isEnabled) return
-  const gen = ++highlightGeneration
+  const lifeGen = lifecycleGeneration
+  const renGen = ++renderGeneration
   document.querySelectorAll('w-mark-t').forEach(node => {
     node.remove()
   })
   transObjects.forEach(obj => obj.range.detach())
   transObjects = []
   transAppearCache.clear()
+  transNodeMap.clear()
   resetHighlight()
-  readStorageAndHighlight(gen)
+  readStorageAndHighlight(lifeGen, renGen).then(ok => {
+    if (ok && lifeGen === lifecycleGeneration && isEnabled) {
+      ensureListenersAttached()
+    }
+  })
 }
 
 function listenBackgroundMessage() {
@@ -746,7 +808,7 @@ function listenBackgroundMessage() {
     chrome.runtime.onMessage.removeListener(bgMessageListener)
   }
   bgMessageListener = msg => {
-    const { action, word, context } = msg
+    const { action, word, context, oldText } = msg
     switch (action) {
       case Messages.set_known:
         _makeAsKnown(word)
@@ -761,7 +823,7 @@ function listenBackgroundMessage() {
         _addOrUpdateContext(context, true)
         break
       case Messages.edit_context:
-        _addOrUpdateContext(context, false)
+        _addOrUpdateContext(context, false, oldText)
         break
       case Messages.delete_context:
         _deleteContext(context)
@@ -800,25 +862,39 @@ export function isHighlightEnabled() {
 }
 
 export async function init(): Promise<boolean> {
+  if (isEnabled && activeInitPromise) {
+    return activeInitPromise
+  }
   if (isEnabled) return true
+
   isEnabled = true
-  const gen = ++highlightGeneration
+  const lifeGen = ++lifecycleGeneration
+  const renGen = ++renderGeneration
   intersectionObserver = createIntersectionObserver()
-  const ready = await readStorageAndHighlight(gen)
-  if (!ready || gen !== highlightGeneration || !isEnabled) {
-    return false
+
+  const run = (async () => {
+    const ready = await readStorageAndHighlight(lifeGen, renGen)
+    if (!ready || lifeGen !== lifecycleGeneration || !isEnabled) {
+      return false
+    }
+    ensureListenersAttached()
+    return true
+  })()
+
+  activeInitPromise = run
+  try {
+    return await run
+  } finally {
+    if (activeInitPromise === run) {
+      activeInitPromise = null
+    }
   }
-  observeDomChange()
-  listenBackgroundMessage()
-  if (!resizeListener) {
-    resizeListener = debounce(rebuildIntersectionObserver, 250)
-    window.addEventListener('resize', resizeListener)
-  }
-  return true
 }
 
 export function disableHighlight() {
-  highlightGeneration++
+  lifecycleGeneration++
+  renderGeneration++
+  activeInitPromise = null
   if (!isEnabled) return
   isEnabled = false
   domObserver?.disconnect()
@@ -838,6 +914,7 @@ export function disableHighlight() {
   transObjects.forEach(obj => obj.range.detach())
   transObjects = []
   transAppearCache.clear()
+  transNodeMap.clear()
   resetPreloadQueue()
   resetHighlight()
 }

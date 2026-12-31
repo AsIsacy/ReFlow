@@ -330,21 +330,24 @@ test.describe('Test extension', () => {
     const saveImg = page.locator('css=wh-root .word_card .toolbar button[title="save context"] img')
     await expect(saveImg).toHaveAttribute('src', /icons\/star\.png$/)
 
-    // Unbound keys (e.g. Space / j) must NOT be prevented while card is visible
+    // Unbound keys (Space / j) AND global Tab outside card focus must NOT be prevented
     const prevented = await page.evaluate(() => {
       let spacePrevented = true
       let jPrevented = true
+      let tabPrevented = true
       const onKey = (e: KeyboardEvent) => {
         if (e.key === ' ') spacePrevented = e.defaultPrevented
         if (e.key === 'j') jPrevented = e.defaultPrevented
+        if (e.key === 'Tab') tabPrevented = e.defaultPrevented
       }
       document.addEventListener('keydown', onKey)
       document.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', cancelable: true, bubbles: true }))
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', cancelable: true, bubbles: true }))
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', cancelable: true, bubbles: true }))
       document.removeEventListener('keydown', onKey)
-      return { spacePrevented, jPrevented }
+      return { spacePrevented, jPrevented, tabPrevented }
     })
-    expect(prevented).toEqual({ spacePrevented: false, jPrevented: false })
+    expect(prevented).toEqual({ spacePrevented: false, jPrevented: false, tabPrevented: false })
 
     // Save context and verify icon switches to filled-star.png
     await page.keyboard.press('s')
@@ -421,9 +424,10 @@ test.describe('Test extension', () => {
     await expect(page.locator('w-mark-t[data-word="ephemeral"]')).toHaveCount(1, { timeout: 5000 })
 
     // Replacing textContent of a still-connected paragraph must clear stale collapsed ranges
+    // AND re-annotate repeated words whose previous <w-mark-t> node was removed
     await page.evaluate(() => {
       const p = document.querySelector('p')!
-      p.textContent = 'A completely new serendipity sentence.'
+      p.textContent = 'A completely new ephemeral serendipity sentence.'
     })
     await expect
       .poll(async () => {
@@ -442,6 +446,8 @@ test.describe('Test extension', () => {
           return { collapsed, ephemeral, serendipity }
         })
       })
-      .toEqual({ collapsed: 0, ephemeral: 0, serendipity: 1 })
+      .toEqual({ collapsed: 0, ephemeral: 1, serendipity: 1 })
+    await expect(page.locator('w-mark-t[data-word="ephemeral"]')).toHaveCount(1, { timeout: 5000 })
+    await expect(page.locator('w-mark-t[data-word="serendipity"]')).toHaveCount(1, { timeout: 5000 })
   })
 })

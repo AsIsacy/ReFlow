@@ -1,5 +1,14 @@
-import { StorageKey, WordMap, ContextMap, WordMutationLog, ContextTombstoneMap } from '../../constant'
-import { mergeKnowns, mergeContexts, cleanupContexts, getAllKnownSync, getLocalValue } from '../storage'
+import { StorageKey, WordMap, ContextMap, WordMutationLog, ContextTombstoneMap, Levels } from '../../constant'
+import {
+  mergeKnowns,
+  mergeContexts,
+  cleanupContexts,
+  getAllKnownSync,
+  getLocalValue,
+  runStorageOperation,
+  sanitizeContextsForExport,
+  sanitizeTombstones
+} from '../storage'
 import { SettingType, mergeSetting, sanitizeSettingsForSync, getGithubToken, getGithubGistId } from '../settings'
 import * as GDrive from './drive'
 import { getGistData, updateGist } from './github'
@@ -15,8 +24,14 @@ export type BackupData = {
   context_tombstones?: ContextTombstoneMap
 }
 
+const VALID_LEVEL_KEYS = new Set<string>(Levels.map(([k]) => k))
+
 function isPlainObject(value: unknown): value is Record<string, any> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
 }
 
 export function validateBackupData(raw: unknown): BackupData {
@@ -28,7 +43,7 @@ export function validateBackupData(raw: unknown): BackupData {
     throw new Error('Backup is missing a valid "known" object.')
   }
   for (const [word, val] of Object.entries(raw[StorageKey.known])) {
-    if (typeof word !== 'string' || (typeof val !== 'string' && typeof val !== 'number')) {
+    if (typeof word !== 'string' || !word || (typeof val !== 'string' && typeof val !== 'number')) {
       throw new Error(`Invalid known word entry "${word}".`)
     }
   }
@@ -49,9 +64,24 @@ export function validateBackupData(raw: unknown): BackupData {
           typeof item.text !== 'string' ||
           typeof item.url !== 'string' ||
           typeof item.title !== 'string' ||
-          typeof item.timestamp !== 'number'
+          !isFiniteNumber(item.timestamp)
         ) {
           throw new Error(`Invalid context entry for "${word}".`)
+        }
+        if (item.id !== undefined && typeof item.id !== 'string') {
+          throw new Error(`Invalid context id for "${word}".`)
+        }
+        if (item.updatedAt !== undefined && !isFiniteNumber(item.updatedAt)) {
+          throw new Error(`Invalid context updatedAt for "${word}".`)
+        }
+        if (item.favicon !== undefined && typeof item.favicon !== 'string') {
+          throw new Error(`Invalid context favicon for "${word}".`)
+        }
+        if (
+          item.aliases !== undefined &&
+          (!Array.isArray(item.aliases) || !item.aliases.every((a: unknown) => typeof a === 'string'))
+        ) {
+          throw new Error(`Invalid context aliases for "${word}".`)
         }
       }
     }
@@ -62,11 +92,18 @@ export function validateBackupData(raw: unknown): BackupData {
     if (!isPlainObject(rawSettings)) {
       throw new Error('Backup "settings" must be an object.')
     }
-    if (rawSettings.levels !== undefined && !Array.isArray(rawSettings.levels)) {
-      throw new Error('Backup "settings.levels" must be an array.')
+    if (
+      rawSettings.levels !== undefined &&
+      (!Array.isArray(rawSettings.levels) ||
+        !rawSettings.levels.every((l: unknown) => typeof l === 'string' && VALID_LEVEL_KEYS.has(l)))
+    ) {
+      throw new Error('Backup "settings.levels" must be an array of valid level keys.')
     }
-    if (rawSettings.blacklist !== undefined && !Array.isArray(rawSettings.blacklist)) {
-      throw new Error('Backup "settings.blacklist" must be an array.')
+    if (
+      rawSettings.blacklist !== undefined &&
+      (!Array.isArray(rawSettings.blacklist) || !rawSettings.blacklist.every((b: unknown) => typeof b === 'string'))
+    ) {
+      throw new Error('Backup "settings.blacklist" must be an array of strings.')
     }
     if (rawSettings.colors !== undefined) {
       if (
@@ -77,22 +114,84 @@ export function validateBackupData(raw: unknown): BackupData {
         throw new Error('Backup "settings.colors" must be an array of color strings.')
       }
     }
-    if (rawSettings.dictOrder !== undefined && !Array.isArray(rawSettings.dictOrder)) {
-      throw new Error('Backup "settings.dictOrder" must be an array.')
+    if (
+      rawSettings.dictOrder !== undefined &&
+      (!Array.isArray(rawSettings.dictOrder) || !rawSettings.dictOrder.every((d: unknown) => typeof d === 'string'))
+    ) {
+      throw new Error('Backup "settings.dictOrder" must be an array of strings.')
     }
-    if (rawSettings.dictTabs !== undefined && !isPlainObject(rawSettings.dictTabs)) {
-      throw new Error('Backup "settings.dictTabs" must be an object.')
+    if (rawSettings.dictTabs !== undefined) {
+      if (
+        !isPlainObject(rawSettings.dictTabs) ||
+        !Object.values(rawSettings.dictTabs).every(v => typeof v === 'boolean')
+      ) {
+        throw new Error('Backup "settings.dictTabs" must map dict names to booleans.')
+      }
     }
-    if (rawSettings.openai !== undefined && !isPlainObject(rawSettings.openai)) {
-      throw new Error('Backup "settings.openai" must be an object.')
+    if (rawSettings.markStyle !== undefined && typeof rawSettings.markStyle !== 'string') {
+      throw new Error('Backup "settings.markStyle" must be a string.')
+    }
+    if (rawSettings.mouseKey !== undefined && typeof rawSettings.mouseKey !== 'string') {
+      throw new Error('Backup "settings.mouseKey" must be a string.')
+    }
+    for (const boolKey of ['showCnTrans', 'autoPronounce', 'showBadgeCount', 'preload', 'autoPauseYoutubeVideo']) {
+      if (rawSettings[boolKey] !== undefined && typeof rawSettings[boolKey] !== 'boolean') {
+        throw new Error(`Backup "settings.${boolKey}" must be a boolean.`)
+      }
+    }
+    for (const numKey of ['mouseHideDelay', 'volume']) {
+      if (rawSettings[numKey] !== undefined && !isFiniteNumber(rawSettings[numKey])) {
+        throw new Error(`Backup "settings.${numKey}" must be a finite number.`)
+      }
+    }
+    if (rawSettings.openai !== undefined) {
+      if (!isPlainObject(rawSettings.openai)) {
+        throw new Error('Backup "settings.openai" must be an object.')
+      }
+      for (const strKey of ['model', 'prompt', 'customModel', 'apiKey', 'apiProxy']) {
+        if (rawSettings.openai[strKey] !== undefined && typeof rawSettings.openai[strKey] !== 'string') {
+          throw new Error(`Backup "settings.openai.${strKey}" must be a string.`)
+        }
+      }
     }
   }
 
-  if (raw[StorageKey.known_mutations] !== undefined && !isPlainObject(raw[StorageKey.known_mutations])) {
-    throw new Error('Backup "known_mutations" must be an object.')
+  for (const tsKey of [
+    StorageKey.knwon_update_timestamp,
+    StorageKey.context_update_timestamp,
+    StorageKey.settings_update_timestamp
+  ]) {
+    if (raw[tsKey] !== undefined && !isFiniteNumber(raw[tsKey])) {
+      throw new Error(`Backup "${tsKey}" must be a finite number.`)
+    }
   }
-  if (raw[StorageKey.context_tombstones] !== undefined && !isPlainObject(raw[StorageKey.context_tombstones])) {
-    throw new Error('Backup "context_tombstones" must be an object.')
+
+  const rawMutations = raw[StorageKey.known_mutations]
+  if (rawMutations !== undefined) {
+    if (!isPlainObject(rawMutations)) {
+      throw new Error('Backup "known_mutations" must be an object.')
+    }
+    for (const [word, entry] of Object.entries(rawMutations)) {
+      if (
+        !isPlainObject(entry) ||
+        (entry.state !== 'known' && entry.state !== 'unknown') ||
+        !isFiniteNumber(entry.timestamp)
+      ) {
+        throw new Error(`Invalid known_mutations entry for "${word}".`)
+      }
+    }
+  }
+
+  const rawTombstones = raw[StorageKey.context_tombstones]
+  if (rawTombstones !== undefined) {
+    if (!isPlainObject(rawTombstones)) {
+      throw new Error('Backup "context_tombstones" must be an object.')
+    }
+    for (const [id, ts] of Object.entries(rawTombstones)) {
+      if (typeof id !== 'string' || !isFiniteNumber(ts)) {
+        throw new Error(`Invalid context_tombstones entry for "${id}".`)
+      }
+    }
   }
 
   return raw as BackupData
@@ -112,47 +211,53 @@ export async function getBackupData(): Promise<BackupData> {
   ])
   const knowns = await getAllKnownSync()
   const sanitizedSettings = sanitizeSettingsForSync(syncs[StorageKey.settings])
+  const sanitizedContexts = sanitizeContextsForExport(cleanupContexts(locals[StorageKey.context] || {}, knowns))
+  const sanitizedTombstones = sanitizeTombstones(locals[StorageKey.context_tombstones])
 
   return {
     [StorageKey.known]: knowns,
     [StorageKey.settings]: sanitizedSettings,
-    [StorageKey.context]: cleanupContexts(locals[StorageKey.context] || {}, knowns),
+    [StorageKey.context]: sanitizedContexts,
     [StorageKey.knwon_update_timestamp]: syncs[StorageKey.knwon_update_timestamp] ?? 0,
     [StorageKey.settings_update_timestamp]: syncs[StorageKey.settings_update_timestamp] ?? 0,
     [StorageKey.context_update_timestamp]: locals[StorageKey.context_update_timestamp] ?? 0,
     [StorageKey.known_mutations]: locals[StorageKey.known_mutations] ?? {},
-    [StorageKey.context_tombstones]: locals[StorageKey.context_tombstones] ?? {}
+    [StorageKey.context_tombstones]: sanitizedTombstones
   }
 }
 
-export async function getMergedData(appData: BackupData, remoteData: BackupData): Promise<BackupData> {
-  const [mergedSettings, setting_update_time] = await mergeSetting(
-    appData[StorageKey.settings] ?? {},
-    remoteData[StorageKey.settings] ?? {},
-    appData[StorageKey.settings_update_timestamp],
-    remoteData[StorageKey.settings_update_timestamp]
-  )
-  const [mergedKnowns, knwon_update_timestamp, mergedKnownMutations] = await mergeKnowns(
-    remoteData[StorageKey.known],
-    remoteData[StorageKey.knwon_update_timestamp],
-    remoteData[StorageKey.known_mutations]
-  )
-  const [mergedContexts, context_update_timestamp, mergedContextTombstones] = await mergeContexts(
-    remoteData[StorageKey.context],
-    remoteData[StorageKey.context_update_timestamp],
-    remoteData[StorageKey.context_tombstones]
-  )
+export async function getMergedData(appData: BackupData, remoteRaw: unknown): Promise<BackupData> {
+  const remoteData = validateBackupData(remoteRaw)
 
-  return {
-    [StorageKey.known]: mergedKnowns,
-    [StorageKey.context]: cleanupContexts(mergedContexts, mergedKnowns),
-    [StorageKey.settings]: mergedSettings,
-    [StorageKey.settings_update_timestamp]: setting_update_time,
-    [StorageKey.knwon_update_timestamp]: knwon_update_timestamp,
-    [StorageKey.context_update_timestamp]: context_update_timestamp,
-    [StorageKey.known_mutations]: mergedKnownMutations,
-    [StorageKey.context_tombstones]: mergedContextTombstones
-  }
+  return runStorageOperation(async () => {
+    const [mergedSettings, setting_update_time] = await mergeSetting(
+      appData[StorageKey.settings] ?? {},
+      remoteData[StorageKey.settings] ?? {},
+      appData[StorageKey.settings_update_timestamp],
+      remoteData[StorageKey.settings_update_timestamp]
+    )
+    const [mergedKnowns, knwon_update_timestamp, mergedKnownMutations] = await mergeKnowns(
+      remoteData[StorageKey.known],
+      remoteData[StorageKey.knwon_update_timestamp],
+      remoteData[StorageKey.known_mutations]
+    )
+    const [mergedContexts, context_update_timestamp, mergedContextTombstones] = await mergeContexts(
+      remoteData[StorageKey.context],
+      remoteData[StorageKey.context_update_timestamp],
+      remoteData[StorageKey.context_tombstones]
+    )
+
+    return {
+      [StorageKey.known]: mergedKnowns,
+      [StorageKey.context]: sanitizeContextsForExport(cleanupContexts(mergedContexts, mergedKnowns)),
+      [StorageKey.settings]: mergedSettings,
+      [StorageKey.settings_update_timestamp]: setting_update_time,
+      [StorageKey.knwon_update_timestamp]: knwon_update_timestamp,
+      [StorageKey.context_update_timestamp]: context_update_timestamp,
+      [StorageKey.known_mutations]: mergedKnownMutations,
+      [StorageKey.context_tombstones]: sanitizeTombstones(mergedContextTombstones)
+    }
+  })
 }
 
 export async function isGoogleDriveSyncEnabled(): Promise<boolean> {
@@ -183,14 +288,15 @@ export async function _syncWithDrive(interactive: boolean = true) {
   }
 
   if (fileId) {
-    // merge and sync
     const appData = await getBackupData()
-    const gdriveData = (await GDrive.downloadFile(fileId)) as BackupData
-    const mergedData = await getMergedData(appData, gdriveData)
+    const gdriveData = await GDrive.downloadFile(fileId)
+    const mergedData =
+      isPlainObject(gdriveData) && Object.keys(gdriveData).length === 0
+        ? appData
+        : await getMergedData(appData, gdriveData)
     const file = new File([JSON.stringify(mergedData)], GDrive.FILE_NAME, { type: 'application/json' })
     await GDrive.uploadFile(file, 'application/json', dirId, fileId)
   } else {
-    // just upload
     const localData = await getBackupData()
     const file = new File([JSON.stringify(localData)], GDrive.FILE_NAME, { type: 'application/json' })
     await GDrive.uploadFile(file, 'application/json', dirId)
@@ -231,18 +337,23 @@ export async function syncWithDrive(interactive: boolean): Promise<number> {
 export async function _syncWithGist(token: string, gistId: string) {
   const appData = await getBackupData()
   const gistData = await getGistData(token, gistId)
-  const mergedData = await getMergedData(appData, gistData)
+  const mergedData =
+    isPlainObject(gistData) && Object.keys(gistData).length === 0
+      ? appData
+      : await getMergedData(appData, gistData)
   await updateGist(token, gistId, mergedData)
 }
 
-let inFlightGistSync: Promise<number> | null = null
+const inFlightGistSyncs = new Map<string, Promise<number>>()
 
 export async function syncWithGist(token: string, gistId: string): Promise<number> {
-  if (inFlightGistSync) {
-    return inFlightGistSync
+  const lockKey = gistId.trim()
+  const existing = inFlightGistSyncs.get(lockKey)
+  if (existing) {
+    return existing
   }
 
-  inFlightGistSync = (async () => {
+  const run = (async () => {
     try {
       await _syncWithGist(token, gistId)
       const latest_gist_sync_time = Date.now()
@@ -255,11 +366,12 @@ export async function syncWithGist(token: string, gistId: string): Promise<numbe
       await chrome.storage.local.set({ [StorageKey.gist_sync_failed_message]: e?.message || 'Sync failed' })
       throw e
     } finally {
-      inFlightGistSync = null
+      inFlightGistSyncs.delete(lockKey)
     }
   })()
 
-  return inFlightGistSync
+  inFlightGistSyncs.set(lockKey, run)
+  return run
 }
 
 export const SYNC_ALARM_NAME = 'SYNC_WITH_GDRIVE'

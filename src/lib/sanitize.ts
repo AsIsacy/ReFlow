@@ -1,5 +1,6 @@
 const BLOCKED_TAGS = new Set([
   'SCRIPT',
+  'STYLE',
   'IFRAME',
   'OBJECT',
   'EMBED',
@@ -160,7 +161,8 @@ const SVG_ATTRS = new Set([
 const SAFE_IMAGE_DATA_URL = /^data:image\/(png|jpe?g|gif|webp);base64,[a-z0-9+/=\s]+$/i
 const SAFE_HTTP_URL = /^https?:\/\//i
 const CONTROL_CHARS = /[\u0000-\u001F\u007F\s]+/g
-const SAFE_SVG_PAINT = /^(?:none|currentColor|transparent|#[0-9a-f]{3,8}|(?:rgb|rgba|hsl|hsla)\([0-9.,%\s]+\)|var\(--[a-z0-9-]+\)|[a-z]+)$/i
+const SAFE_SVG_PAINT =
+  /^(?:none|currentColor|transparent|#[0-9a-f]{3,8}|(?:rgb|rgba|hsl|hsla)\([0-9.,%\s]+\)|var\(--[a-z0-9-]+\)|[a-z]+)$/i
 const SAFE_SVG_TRANSFORM = /^[a-z0-9.,\s()+-]+$/i
 const SAFE_DIMENSION = /^\d+(?:\.\d+)?(?:px|%)?$/i
 
@@ -191,65 +193,6 @@ function isSafeSrc(raw: string): boolean {
 function isSafeAudioUrl(raw: string): boolean {
   const normalized = raw.replace(CONTROL_CHARS, '')
   return SAFE_HTTP_URL.test(normalized)
-}
-
-/**
- * Strip remote CSS fetches, at-rules, host/card selectors, and scope all remaining
- * rules strictly inside `.__dict_container` via CSS nesting.
- */
-function sanitizeScopedStyleSheet(css: string): string {
-  const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '')
-  // Reject any CSS containing @import, @font-face, url(), expression(), javascript:, etc.
-  const strippedAtRules = withoutComments
-    .replace(/@(?:import|charset|namespace)[^;]*;?/gi, '')
-    .replace(/@(?:font-face|keyframes|-webkit-keyframes)[^{]*\{[\s\S]*?\}\s*/gi, '')
-
-  const safeBlocks: string[] = []
-  const ruleRegex = /([^{}@]+)\{([^{}]*)\}/g
-  let match: RegExpExecArray | null
-
-  while ((match = ruleRegex.exec(strippedAtRules))) {
-    const rawSelectors = match[1].trim()
-    const rawBody = match[2].trim()
-    if (!rawSelectors || !rawBody) continue
-
-    // Filter selectors so they cannot escape into host/card chrome
-    const safeSelectors = rawSelectors
-      .split(',')
-      .map(s => s.trim())
-      .filter(
-        s =>
-          Boolean(s) &&
-          !/(?::host|:root|html\b|body\b|wh-card|\.word_card|\.toolbar|\.tabs)/i.test(s) &&
-          /^[a-z0-9_.#\s>~+:[\]='"-]+$/i.test(s)
-      )
-
-    if (safeSelectors.length === 0) continue
-
-    // Filter declarations: forbid any url(), expression(), behavior, position:fixed, z-index abuse
-    const safeDecls = rawBody
-      .split(';')
-      .map(d => d.trim())
-      .filter(d => {
-        if (!d || !d.includes(':')) return false
-        const colonIdx = d.indexOf(':')
-        const prop = d.slice(0, colonIdx).trim().toLowerCase()
-        const val = d.slice(colonIdx + 1).trim()
-        if (!/^[a-z-]+$/.test(prop) || !val) return false
-        if (/(?:url\s*\(|expression\s*\(|javascript:|vbscript:|behavior|-moz-binding|@import)/i.test(val)) {
-          return false
-        }
-        if (prop === 'position' && /\bfixed\b/i.test(val)) return false
-        return true
-      })
-
-    if (safeDecls.length > 0) {
-      safeBlocks.push(`${safeSelectors.join(', ')} { ${safeDecls.join('; ')}; }`)
-    }
-  }
-
-  if (safeBlocks.length === 0) return ''
-  return `.__dict_container {\n${safeBlocks.join('\n')}\n}`
 }
 
 function sanitizeSvgAttributes(el: Element) {
@@ -339,7 +282,7 @@ function sanitizeHtmlAttributes(el: Element, tag: string) {
   }
 }
 
-function sanitizeNode(node: Node, allowStyles: boolean) {
+function sanitizeNode(node: Node) {
   if (node.nodeType === Node.COMMENT_NODE) {
     node.parentNode?.removeChild(node)
     return
@@ -352,23 +295,6 @@ function sanitizeNode(node: Node, allowStyles: boolean) {
   const el = node as Element
   const tag = el.tagName.toUpperCase()
 
-  if (tag === 'STYLE') {
-    if (!allowStyles) {
-      el.remove()
-      return
-    }
-    const scoped = sanitizeScopedStyleSheet(el.textContent ?? '')
-    if (!scoped) {
-      el.remove()
-      return
-    }
-    el.textContent = scoped
-    for (const attr of Array.from(el.attributes)) {
-      el.removeAttribute(attr.name)
-    }
-    return
-  }
-
   if (BLOCKED_TAGS.has(tag)) {
     el.remove()
     return
@@ -376,7 +302,7 @@ function sanitizeNode(node: Node, allowStyles: boolean) {
 
   const children = Array.from(el.childNodes)
   for (const child of children) {
-    sanitizeNode(child, allowStyles)
+    sanitizeNode(child)
   }
 
   if (SVG_TAGS.has(tag)) {
@@ -397,14 +323,13 @@ function sanitizeNode(node: Node, allowStyles: boolean) {
   sanitizeHtmlAttributes(el, tag)
 }
 
-export function sanitizeHtml(html: string, options: { allowStyles?: boolean } = {}): string {
+export function sanitizeHtml(html: string): string {
   if (!html) return ''
-  const allowStyles = options.allowStyles ?? false
   const template = document.createElement('template')
   template.innerHTML = html
 
   for (const child of Array.from(template.content.childNodes)) {
-    sanitizeNode(child, allowStyles)
+    sanitizeNode(child)
   }
 
   return template.innerHTML

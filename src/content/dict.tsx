@@ -42,7 +42,7 @@ export function Dict(props: Props) {
   const safeHtml = () => {
     const raw = def()
     if (!raw) return ''
-    return sanitizeHtml(raw, { allowStyles: dictAdapter.name === 'google' })
+    return sanitizeHtml(raw)
   }
 
   return (

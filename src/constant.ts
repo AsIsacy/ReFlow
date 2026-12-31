@@ -22,6 +22,7 @@ export type WordMap = Record<string, LevelKey>
 
 export type WordContext = {
   id?: string
+  aliases?: string[]
   url: string
   title: string
   text: string
@@ -63,9 +64,11 @@ export enum StorageKey {
   'github_gist_id' = 'github_gist_id',
   'openai_api_key' = 'openai_api_key',
   'openai_api_proxy' = 'openai_api_proxy',
+  'openai_pending_proxy' = 'openai_pending_proxy',
   'gdrive_sync_enabled' = 'gdrive_sync_enabled',
   'known_mutations' = 'known_mutations',
-  'context_tombstones' = 'context_tombstones'
+  'context_tombstones' = 'context_tombstones',
+  'unindexed_known' = 'unindexed_known'
 }
 
 export enum Messages {
@@ -78,7 +81,10 @@ export enum Messages {
   'app_available' = 'app_available',
   'play_audio' = 'play_audio',
   'fetch_html' = 'fetch_html',
-  'ai_explain' = 'ai_explain'
+  'ai_explain' = 'ai_explain',
+  'set_openai_credentials' = 'set_openai_credentials',
+  'sync_drive' = 'sync_drive',
+  'sync_gist' = 'sync_gist'
 }
 
 export const invalidTags = [

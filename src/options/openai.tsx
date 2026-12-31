@@ -1,13 +1,11 @@
 import { createSignal, onCleanup, onMount, Show } from 'solid-js'
-import { StorageKey } from '../constant'
+import { sendMessage } from 'webext-bridge/options'
+import { Messages, StorageKey } from '../constant'
 import { settings, setSetting } from '../lib'
 import {
   DEFAULT_OPENAI_API_PROXY,
-  getOpenAIApiKey,
-  getOpenAIApiProxy,
-  isValidOpenAIApiProxy,
-  setOpenAIApiKey,
-  setOpenAIApiProxy
+  getOpenAICredentialsState,
+  isValidOpenAIApiProxy
 } from '../lib/settings'
 
 export const OpenAISetting = () => {
@@ -15,15 +13,15 @@ export const OpenAISetting = () => {
   const [showApiKey, setShowApiKey] = createSignal(false)
   const [apiProxy, setApiProxy] = createSignal(DEFAULT_OPENAI_API_PROXY)
   const [savedApiProxy, setSavedApiProxy] = createSignal(DEFAULT_OPENAI_API_PROXY)
+  const [pendingProxy, setPendingProxy] = createSignal('')
   const [proxyError, setProxyError] = createSignal('')
 
   onMount(() => {
-    getOpenAIApiKey().then(key => {
-      setApiKey(key)
-    })
-    getOpenAIApiProxy().then(proxy => {
-      setApiProxy(proxy)
-      setSavedApiProxy(proxy)
+    getOpenAICredentialsState().then(state => {
+      setApiKey(state.apiKey)
+      setApiProxy(state.apiProxy)
+      setSavedApiProxy(state.apiProxy)
+      setPendingProxy(state.pendingProxy)
     })
 
     const onStorageChange = (changes: { [key: string]: chrome.storage.StorageChange }, namespace: string) => {
@@ -37,6 +35,9 @@ export const OpenAISetting = () => {
         setSavedApiProxy(nextProxy)
         setProxyError('')
       }
+      if (changes[StorageKey.openai_pending_proxy]) {
+        setPendingProxy(changes[StorageKey.openai_pending_proxy].newValue || '')
+      }
     }
     chrome.storage.onChanged.addListener(onStorageChange)
     onCleanup(() => chrome.storage.onChanged.removeListener(onStorageChange))
@@ -44,8 +45,9 @@ export const OpenAISetting = () => {
 
   const onApiKeyChange = (e: Event) => {
     const target = e.target as HTMLInputElement
-    setApiKey(target.value)
-    setOpenAIApiKey(target.value)
+    const value = target.value
+    setApiKey(value)
+    sendMessage(Messages.set_openai_credentials, { apiKey: value }, 'background')
   }
 
   const onApiProxyInput = (e: Event) => {
@@ -60,10 +62,24 @@ export const OpenAISetting = () => {
       setProxyError('Proxy URL must use https:// (or http://localhost / http://127.0.0.1).')
       return
     }
-    await setOpenAIApiProxy(candidate)
-    setApiProxy(candidate)
-    setSavedApiProxy(candidate)
+    const nextState = await sendMessage(Messages.set_openai_credentials, { apiProxy: candidate }, 'background')
+    setApiProxy(nextState.apiProxy)
+    setSavedApiProxy(nextState.apiProxy)
+    setPendingProxy(nextState.pendingProxy)
     setProxyError('')
+  }
+
+  const onApprovePendingProxy = async () => {
+    const nextState = await sendMessage(Messages.set_openai_credentials, { approvePendingProxy: true }, 'background')
+    setApiProxy(nextState.apiProxy)
+    setSavedApiProxy(nextState.apiProxy)
+    setPendingProxy(nextState.pendingProxy)
+    setProxyError('')
+  }
+
+  const onDismissPendingProxy = async () => {
+    const nextState = await sendMessage(Messages.set_openai_credentials, { dismissPendingProxy: true }, 'background')
+    setPendingProxy(nextState.pendingProxy)
   }
 
   const onPromptChange = (e: Event) => {
@@ -157,6 +173,19 @@ export const OpenAISetting = () => {
             </div>
             <Show when={proxyError()}>
               <span class="text-error text-xs text-left">{proxyError()}</span>
+            </Show>
+            <Show when={pendingProxy()}>
+              <div class="alert alert-warning py-2 px-3 text-xs flex flex-col items-start gap-2 mt-1">
+                <span class="break-all">Approve migrated proxy: {pendingProxy()}</span>
+                <div class="flex gap-2">
+                  <button type="button" class="btn btn-xs btn-primary" onclick={onApprovePendingProxy}>
+                    Approve
+                  </button>
+                  <button type="button" class="btn btn-xs btn-ghost" onclick={onDismissPendingProxy}>
+                    Dismiss
+                  </button>
+                </div>
+              </div>
             </Show>
           </div>
         </div>

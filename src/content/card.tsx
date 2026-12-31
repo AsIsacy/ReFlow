@@ -109,11 +109,14 @@ export const WhCard = customElement('wh-card', () => {
   }
 
   onMount(() => {
-    readBlacklist().then(blacklist => {
-      syncSiteEnabledState(blacklist)
-    })
+    const mountGen = siteToggleGeneration
     chrome.storage.onChanged.addListener(onStorageChanged)
     chrome.runtime.onMessage.addListener(onRuntimeMessage)
+    readBlacklist().then(blacklist => {
+      // Do not overwrite a newer blacklist change that arrived while reading initial storage
+      if (siteToggleGeneration !== mountGen) return
+      syncSiteEnabledState(blacklist)
+    })
   })
 
   createEffect(() => {
@@ -251,25 +254,28 @@ export const WhCard = customElement('wh-card', () => {
             const sections = container.querySelectorAll(selector) as NodeListOf<HTMLElement>
             if (sections.length > 0) {
               const rootMargin = 30
+              const prevScrollTop = container.scrollTop
               const firstInViewportIndex = Array.from(sections).findIndex(s => {
                 return s.offsetTop > container.scrollTop
               })
-              if (e.key === 'ArrowUp') {
-                if (firstInViewportIndex > 0) {
-                  container.scrollTop = sections[firstInViewportIndex - 1].offsetTop - rootMargin
-                }
+              if (e.key === 'ArrowUp' && firstInViewportIndex > 0) {
+                container.scrollTop = sections[firstInViewportIndex - 1].offsetTop - rootMargin
+                handled = container.scrollTop !== prevScrollTop
               }
-              if (e.key === 'ArrowDown') {
-                if (firstInViewportIndex < sections.length - 1) {
-                  container.scrollTop = sections[firstInViewportIndex + 1].offsetTop - rootMargin
-                }
+              if (e.key === 'ArrowDown' && firstInViewportIndex < sections.length - 1) {
+                container.scrollTop = sections[firstInViewportIndex + 1].offsetTop - rootMargin
+                handled = container.scrollTop !== prevScrollTop
               }
-              handled = true
             }
           }
         }
         const totalTabs = tabCount() + (wordContexts().length > 0 ? 1 : 0)
-        if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Tab') && totalTabs > 1) {
+        const cardHasFocus = Boolean(
+          document.activeElement?.tagName === 'WH-CARD' || getCardNode()?.contains(document.activeElement)
+        )
+        const canSwitchTab =
+          totalTabs > 1 && (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || (e.key === 'Tab' && cardHasFocus))
+        if (canSwitchTab) {
           const maxIndex = wordContexts().length > 0 ? tabCount() : tabCount() - 1
           if (e.key === 'ArrowLeft') {
             setTabIndex(tabIndex() > 0 ? tabIndex() - 1 : maxIndex)

@@ -3,6 +3,7 @@ import { getSyncValue } from './storage'
 import { StorageKey, LevelKey, WordInfoMap } from '../constant'
 import { debounce } from '../lib/utils'
 import { triggerSyncJob } from './backup/sync'
+import type { OpenAICredentialsPayload, OpenAICredentialsState } from '../message'
 
 const DEFAULT_DICTS = {
   collins: true,
@@ -103,91 +104,238 @@ export function sanitizeSettingsForSync(input?: Record<string, any>): SettingTyp
   return filled as SettingType
 }
 
-let legacyMigrationChain: Promise<void> = Promise.resolve()
+function hasUnmigratedLegacyFields(raw?: Record<string, any>): boolean {
+  if (!raw || typeof raw !== 'object') return false
+  return Boolean(
+    'githubToken' in raw ||
+      'githubGistId' in raw ||
+      (raw.openai && typeof raw.openai === 'object' && ('apiKey' in raw.openai || 'apiProxy' in raw.openai))
+  )
+}
+
+/**
+ * Single serialized queue for ALL OpenAI credential & legacy sync-credential mutations
+ * inside the background service worker (and unit tests).
+ */
+let credentialOpChain: Promise<unknown> = Promise.resolve()
+
+export function runCredentialOperation<T>(task: () => Promise<T>): Promise<T> {
+  const next = credentialOpChain.catch(() => {}).then(task)
+  credentialOpChain = next.catch(() => {})
+  return next
+}
+
+export async function getOpenAICredentialsState(): Promise<OpenAICredentialsState> {
+  const locals = await chrome.storage.local.get([
+    StorageKey.openai_api_key,
+    StorageKey.openai_api_proxy,
+    StorageKey.openai_pending_proxy
+  ])
+  const rawProxy = typeof locals[StorageKey.openai_api_proxy] === 'string' ? locals[StorageKey.openai_api_proxy] : ''
+  const rawPending =
+    typeof locals[StorageKey.openai_pending_proxy] === 'string' ? locals[StorageKey.openai_pending_proxy] : ''
+
+  return {
+    apiKey: typeof locals[StorageKey.openai_api_key] === 'string' ? locals[StorageKey.openai_api_key] : '',
+    apiProxy: rawProxy && isValidOpenAIApiProxy(rawProxy) ? rawProxy : DEFAULT_OPENAI_API_PROXY,
+    pendingProxy: rawPending && isValidOpenAIApiProxy(rawPending) ? rawPending : ''
+  }
+}
+
+export function applyOpenAICredentialsUpdate(payload: OpenAICredentialsPayload): Promise<OpenAICredentialsState> {
+  return runCredentialOperation(async () => {
+    const current = await getOpenAICredentialsState()
+    const toSet: Record<string, any> = {}
+    const toRemove: string[] = []
+
+    let nextKey = current.apiKey
+    let nextProxy = current.apiProxy
+    let nextPending = current.pendingProxy
+
+    if (payload.apiKey !== undefined) {
+      const trimmedKey = payload.apiKey.trim()
+      if (!payload.onlyIfEmpty || !current.apiKey) {
+        nextKey = trimmedKey
+        if (trimmedKey) {
+          toSet[StorageKey.openai_api_key] = trimmedKey
+        } else {
+          toRemove.push(StorageKey.openai_api_key)
+        }
+      }
+    }
+
+    if (payload.approvePendingProxy && current.pendingProxy && isValidOpenAIApiProxy(current.pendingProxy)) {
+      nextProxy = current.pendingProxy
+      nextPending = ''
+      if (nextProxy === DEFAULT_OPENAI_API_PROXY) {
+        toRemove.push(StorageKey.openai_api_proxy)
+      } else {
+        toSet[StorageKey.openai_api_proxy] = nextProxy
+      }
+      toRemove.push(StorageKey.openai_pending_proxy)
+    } else if (payload.dismissPendingProxy) {
+      nextPending = ''
+      toRemove.push(StorageKey.openai_pending_proxy)
+    }
+
+    if (payload.apiProxy !== undefined) {
+      const trimmedProxy = payload.apiProxy.trim()
+      if (!trimmedProxy || trimmedProxy === DEFAULT_OPENAI_API_PROXY) {
+        nextProxy = DEFAULT_OPENAI_API_PROXY
+        nextPending = ''
+        toRemove.push(StorageKey.openai_api_proxy, StorageKey.openai_pending_proxy)
+      } else {
+        if (!isValidOpenAIApiProxy(trimmedProxy)) {
+          throw new Error('OpenAI API proxy must use HTTPS (or http://localhost / http://127.0.0.1).')
+        }
+        nextProxy = trimmedProxy
+        nextPending = ''
+        toSet[StorageKey.openai_api_proxy] = trimmedProxy
+        toRemove.push(StorageKey.openai_pending_proxy)
+      }
+    }
+
+    if (Object.keys(toSet).length > 0) {
+      await chrome.storage.local.set(toSet)
+    }
+    if (toRemove.length > 0) {
+      await chrome.storage.local.remove(Array.from(new Set(toRemove)))
+    }
+
+    return {
+      apiKey: nextKey,
+      apiProxy: nextProxy,
+      pendingProxy: nextPending
+    }
+  })
+}
 
 /**
  * Serialized migration executed exclusively by the background service worker.
- * Migrates legacy credentials embedded inside chrome.storage.sync.settings into
- * their dedicated storage keys before scrubbing them from sync.settings.
+ * Shares the same queue as manual credential edits, stores migrated custom proxies
+ * as pending (requiring explicit local approval), and only scrubs sync fields whose
+ * exact migrated values were verified locally.
  */
 export function migrateLegacyCredentialsFromSync(): Promise<void> {
   if (typeof chrome === 'undefined' || !chrome.storage?.sync || !chrome.storage?.local) {
     return Promise.resolve()
   }
 
-  legacyMigrationChain = legacyMigrationChain
-    .catch(() => {})
-    .then(async () => {
-      const rawSettings = (await getSyncValue(StorageKey.settings)) as Record<string, any> | undefined
-      if (!rawSettings || typeof rawSettings !== 'object') return
+  return runCredentialOperation(async () => {
+    const rawSettings = (await getSyncValue(StorageKey.settings)) as Record<string, any> | undefined
+    if (!hasUnmigratedLegacyFields(rawSettings)) return
 
-      const legacyApiKey = typeof rawSettings.openai?.apiKey === 'string' ? rawSettings.openai.apiKey.trim() : ''
-      const legacyApiProxy =
-        typeof rawSettings.openai?.apiProxy === 'string' ? rawSettings.openai.apiProxy.trim() : ''
-      const legacyGithubToken =
-        typeof rawSettings.githubToken === 'string' ? rawSettings.githubToken.trim() : ''
-      const legacyGithubGistId =
-        typeof rawSettings.githubGistId === 'string' ? rawSettings.githubGistId.trim() : ''
+    const legacyApiKey = typeof rawSettings!.openai?.apiKey === 'string' ? rawSettings!.openai.apiKey.trim() : ''
+    const legacyApiProxy =
+      typeof rawSettings!.openai?.apiProxy === 'string' ? rawSettings!.openai.apiProxy.trim() : ''
+    const legacyGithubToken =
+      typeof rawSettings!.githubToken === 'string' ? rawSettings!.githubToken.trim() : ''
+    const legacyGithubGistId =
+      typeof rawSettings!.githubGistId === 'string' ? rawSettings!.githubGistId.trim() : ''
 
-      const hasLegacyFields =
-        'githubToken' in rawSettings ||
-        'githubGistId' in rawSettings ||
-        (rawSettings.openai && ('apiKey' in rawSettings.openai || 'apiProxy' in rawSettings.openai))
+    const currentLocal = await getOpenAICredentialsState()
+    const localToSet: Record<string, any> = {}
 
-      if (!hasLegacyFields) return
+    if (legacyApiKey && !currentLocal.apiKey) {
+      localToSet[StorageKey.openai_api_key] = legacyApiKey
+    }
 
-      if (legacyApiKey) {
-        const existingLocalKey = await getOpenAIApiKey()
-        if (!existingLocalKey) {
-          await setOpenAIApiKey(legacyApiKey)
-          const verified = await getOpenAIApiKey()
-          if (verified !== legacyApiKey) {
-            throw new Error('Failed to verify local OpenAI API key persistence before scrubbing sync settings')
-          }
+    // Never silently activate a synced custom proxy; park it as pending for explicit local approval.
+    if (
+      legacyApiProxy &&
+      legacyApiProxy !== DEFAULT_OPENAI_API_PROXY &&
+      isValidOpenAIApiProxy(legacyApiProxy) &&
+      currentLocal.apiProxy === DEFAULT_OPENAI_API_PROXY &&
+      currentLocal.pendingProxy !== legacyApiProxy
+    ) {
+      localToSet[StorageKey.openai_pending_proxy] = legacyApiProxy
+    }
+
+    if (Object.keys(localToSet).length > 0) {
+      await chrome.storage.local.set(localToSet)
+      if (localToSet[StorageKey.openai_api_key]) {
+        const verified = await getOpenAICredentialsState()
+        if (verified.apiKey !== localToSet[StorageKey.openai_api_key]) {
+          throw new Error('Failed to verify local OpenAI API key persistence before scrubbing sync settings')
         }
       }
+    }
 
-      if (legacyApiProxy && isValidOpenAIApiProxy(legacyApiProxy)) {
-        const existingLocalProxy = await getStoredOpenAIApiProxy()
-        if (!existingLocalProxy) {
-          await setOpenAIApiProxy(legacyApiProxy)
+    if (legacyGithubToken && !(await getGithubToken())) {
+      await setGithubToken(legacyGithubToken)
+    }
+
+    if (legacyGithubGistId && !(await getGithubGistId())) {
+      await setGithubGistId(legacyGithubGistId)
+    }
+
+    // Re-read the latest sync settings and ONLY scrub legacy fields matching what we just handled.
+    const latestRaw = (await getSyncValue(StorageKey.settings)) as Record<string, any> | undefined
+    if (!latestRaw || typeof latestRaw !== 'object') return
+
+    const nextSync: Record<string, any> = JSON.parse(JSON.stringify(latestRaw))
+    let changed = false
+
+    if ('githubToken' in nextSync) {
+      const cur = typeof nextSync.githubToken === 'string' ? nextSync.githubToken.trim() : ''
+      if (cur === legacyGithubToken) {
+        delete nextSync.githubToken
+        changed = true
+      }
+    }
+    if ('githubGistId' in nextSync) {
+      const cur = typeof nextSync.githubGistId === 'string' ? nextSync.githubGistId.trim() : ''
+      if (cur === legacyGithubGistId) {
+        delete nextSync.githubGistId
+        changed = true
+      }
+    }
+    if (nextSync.openai && typeof nextSync.openai === 'object') {
+      if ('apiKey' in nextSync.openai) {
+        const cur = typeof nextSync.openai.apiKey === 'string' ? nextSync.openai.apiKey.trim() : ''
+        if (cur === legacyApiKey) {
+          delete nextSync.openai.apiKey
+          changed = true
         }
       }
-
-      if (legacyGithubToken) {
-        const existingToken = await getGithubToken()
-        if (!existingToken) {
-          await setGithubToken(legacyGithubToken)
+      if ('apiProxy' in nextSync.openai) {
+        const cur = typeof nextSync.openai.apiProxy === 'string' ? nextSync.openai.apiProxy.trim() : ''
+        if (cur === legacyApiProxy) {
+          delete nextSync.openai.apiProxy
+          changed = true
         }
       }
+    }
 
-      if (legacyGithubGistId) {
-        const existingGistId = await getGithubGistId()
-        if (!existingGistId) {
-          await setGithubGistId(legacyGithubGistId)
-        }
-      }
-
-      // Re-read the latest sync settings to avoid clobbering concurrent preference edits
-      const latestRaw = (await getSyncValue(StorageKey.settings)) as Record<string, any> | undefined
-      if (!latestRaw || typeof latestRaw !== 'object') return
-
-      const cleaned = sanitizeSettingsForSync(latestRaw)
+    if (changed) {
       await chrome.storage.sync.set({
-        [StorageKey.settings]: cleaned
+        [StorageKey.settings]: nextSync
       })
-    })
-
-  return legacyMigrationChain
+    }
+  })
 }
 
 export async function syncSettings(updateTime?: number) {
   try {
     const sanitized = sanitizeSettingsForSync(settings())
-    const oldSettings = await getSyncValue(StorageKey.settings)
-    if (isSettingsEqual(sanitized, oldSettings)) return
+    const oldSettings = (await getSyncValue(StorageKey.settings)) as Record<string, any> | undefined
+    if (isSettingsEqual(sanitized, sanitizeSettingsForSync(oldSettings)) && !hasUnmigratedLegacyFields(oldSettings)) {
+      return
+    }
+
+    // Preserve any unmigrated legacy credential fields so background migration can move them first.
+    const toPersist: Record<string, any> = JSON.parse(JSON.stringify(sanitized))
+    if (hasUnmigratedLegacyFields(oldSettings)) {
+      if ('githubToken' in oldSettings!) toPersist.githubToken = oldSettings!.githubToken
+      if ('githubGistId' in oldSettings!) toPersist.githubGistId = oldSettings!.githubGistId
+      if (oldSettings!.openai && typeof oldSettings!.openai === 'object') {
+        if ('apiKey' in oldSettings!.openai) toPersist.openai.apiKey = oldSettings!.openai.apiKey
+        if ('apiProxy' in oldSettings!.openai) toPersist.openai.apiProxy = oldSettings!.openai.apiProxy
+      }
+    }
+
     await chrome.storage.sync.set({
-      [StorageKey.settings]: sanitized,
+      [StorageKey.settings]: toPersist,
       [StorageKey.settings_update_timestamp]: updateTime ?? Date.now()
     })
   } catch (e) {
@@ -197,12 +345,6 @@ export async function syncSettings(updateTime?: number) {
 
 export async function resotreSettings(values: Record<string, any>) {
   values = values ?? DEFAULT_SETTINGS
-  // Migrate legacy embedded API key only when no local key is already configured.
-  // Never silently accept an untrusted apiProxy from a backup file.
-  const legacyKey = typeof values?.openai?.apiKey === 'string' ? values.openai.apiKey.trim() : ''
-  if (legacyKey && !(await getOpenAIApiKey())) {
-    await setOpenAIApiKey(legacyKey)
-  }
   const sanitized = sanitizeSettingsForSync(values)
   setSettings(sanitized)
   await syncSettings()
@@ -305,42 +447,11 @@ export function initSettings() {
 initSettings()
 
 export async function getOpenAIApiKey(): Promise<string> {
-  const result = await chrome.storage.local.get(StorageKey.openai_api_key)
-  return result[StorageKey.openai_api_key] || ''
-}
-
-export async function setOpenAIApiKey(apiKey: string): Promise<void> {
-  const trimmed = apiKey.trim()
-  if (trimmed) {
-    await chrome.storage.local.set({ [StorageKey.openai_api_key]: trimmed })
-  } else {
-    await chrome.storage.local.remove(StorageKey.openai_api_key)
-  }
-}
-
-async function getStoredOpenAIApiProxy(): Promise<string> {
-  const result = await chrome.storage.local.get(StorageKey.openai_api_proxy)
-  return result[StorageKey.openai_api_proxy] || ''
+  return (await getOpenAICredentialsState()).apiKey
 }
 
 export async function getOpenAIApiProxy(): Promise<string> {
-  const stored = await getStoredOpenAIApiProxy()
-  if (stored && isValidOpenAIApiProxy(stored)) {
-    return stored
-  }
-  return DEFAULT_OPENAI_API_PROXY
-}
-
-export async function setOpenAIApiProxy(proxy: string): Promise<void> {
-  const trimmed = proxy.trim()
-  if (!trimmed || trimmed === DEFAULT_OPENAI_API_PROXY) {
-    await chrome.storage.local.remove(StorageKey.openai_api_proxy)
-    return
-  }
-  if (!isValidOpenAIApiProxy(trimmed)) {
-    throw new Error('OpenAI API proxy must use HTTPS (or http://localhost / http://127.0.0.1).')
-  }
-  await chrome.storage.local.set({ [StorageKey.openai_api_proxy]: trimmed })
+  return (await getOpenAICredentialsState()).apiProxy
 }
 
 export async function getGithubToken(): Promise<string> {

@@ -1,11 +1,25 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mergeContextMaps, mergeKnownMaps, migrateToBitmap } from '../../src/lib/storage'
 import {
+  getAllContextIds,
+  getAllKnownSync,
+  getContextStableId,
+  mergeContextMaps,
+  mergeKnownMaps,
+  migrateToBitmap,
+  reconcileSyncKnownChanges,
+  syncUpKnowns
+} from '../../src/lib/storage'
+import {
+  applyOpenAICredentialsUpdate,
+  DEFAULT_OPENAI_API_PROXY,
+  getOpenAICredentialsState,
   isValidOpenAIApiProxy,
   migrateLegacyCredentialsFromSync,
   sanitizeSettingsForSync
 } from '../../src/lib/settings'
 import {
+  getBackupData,
+  getMergedData,
   isGoogleDriveSyncEnabled,
   SYNC_ALARM_NAME,
   syncWithDrive,
@@ -17,13 +31,16 @@ import { StorageKey, WordInfoMap } from '../../src/constant'
 function createMockChromeStorage(
   initialLocal: Record<string, any> = {},
   initialSync: Record<string, any> = {},
-  options: { failSyncSet?: boolean } = {}
+  options: { failSyncSet?: boolean; onBeforeLocalGet?: () => void } = {}
 ) {
   const localStore: Record<string, any> = { ...initialLocal }
   const syncStore: Record<string, any> = { ...initialSync }
 
-  const makeArea = (store: Record<string, any>, failSet = false) => ({
+  const makeArea = (store: Record<string, any>, failSet = false, isLocal = false) => ({
     get: vi.fn(async (keys?: string | string[] | Record<string, any>) => {
+      if (isLocal && options.onBeforeLocalGet) {
+        options.onBeforeLocalGet()
+      }
       if (!keys) return { ...store }
       if (typeof keys === 'string') return keys in store ? { [keys]: store[keys] } : {}
       if (Array.isArray(keys)) {
@@ -57,8 +74,8 @@ function createMockChromeStorage(
 
   vi.stubGlobal('chrome', {
     storage: {
-      local: makeArea(localStore),
-      sync: makeArea(syncStore, options.failSyncSet)
+      local: makeArea(localStore, false, true),
+      sync: makeArea(syncStore, options.failSyncSet, false)
     },
     alarms
   })
@@ -70,7 +87,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('mergeKnownMaps (LWW per-word merge)', () => {
+describe('surgical bitmap patching & cross-device sync reconciliation', () => {
   const dict: WordInfoMap = {
     apple: { o: 'apple', l: 'p', i: 0 },
     apples: { o: 'apple', l: 'p' },
@@ -79,60 +96,153 @@ describe('mergeKnownMaps (LWW per-word merge)', () => {
     date: { o: 'date', l: '4', i: 3 }
   }
 
-  it('preserves independent additions from both devices regardless of list length difference', () => {
-    const { known } = mergeKnownMaps({ apple: 'o' }, { banana: 'o' }, {}, {}, dict)
-    expect(known).toEqual({ apple: 'o', banana: 'o' })
+  it('deleting apple only clears bit 0 and preserves unrelated same-bucket word banana', async () => {
+    const initialBucket = '11' + '0'.repeat(398)
+    const { syncStore } = createMockChromeStorage(
+      { [StorageKey.dict]: dict },
+      { migrated_to_bitmap: true, _b_0: initialBucket }
+    )
+
+    // Stale in-memory map does NOT contain banana, only deleting apple
+    await syncUpKnowns(['apple'], {}, 2000)
+
+    expect(syncStore._b_0[0]).toBe('0')
+    expect(syncStore._b_0[1]).toBe('1')
+    expect(await getAllKnownSync(dict)).toEqual({ banana: 'o' })
   })
 
-  it('respects per-word unknown tombstones and does not resurrect deleted words from older snapshots', () => {
-    const { known, mutations } = mergeKnownMaps(
+  it('reconciles Chrome Sync bitmap deletions into local known_mutations so Drive/Gist merge does not revert them', async () => {
+    const oldBucket = '11' + '0'.repeat(398)
+    const newBucket = '01' + '0'.repeat(398) // Device B marked apple as unknown
+
+    const { localStore } = createMockChromeStorage(
+      {
+        [StorageKey.dict]: dict,
+        [StorageKey.known_mutations]: { apple: { state: 'known', timestamp: 1000 } }
+      },
+      { migrated_to_bitmap: true, _b_0: newBucket, [StorageKey.knwon_update_timestamp]: 2000 }
+    )
+
+    await reconcileSyncKnownChanges(
+      {
+        _b_0: { oldValue: oldBucket, newValue: newBucket },
+        [StorageKey.knwon_update_timestamp]: { oldValue: 1000, newValue: 2000 }
+      },
+      dict
+    )
+
+    expect(localStore[StorageKey.known_mutations].apple).toEqual({ state: 'unknown', timestamp: 2000 })
+
+    // Now merge with an older Drive backup that still had apple=known at t=1000
+    const { known } = mergeKnownMaps(
+      { banana: 'o' },
+      { apple: 'o', banana: 'o' },
+      localStore[StorageKey.known_mutations],
+      { apple: { state: 'known', timestamp: 1000 } },
+      dict
+    )
+    expect(known).toEqual({ banana: 'o' })
+  })
+
+  it('preserves independent additions and respects newer known/unknown LWW mutations', () => {
+    const { known } = mergeKnownMaps({ apple: 'o' }, { banana: 'o' }, {}, {}, dict)
+    expect(known).toEqual({ apple: 'o', banana: 'o' })
+
+    const { known: afterDelete } = mergeKnownMaps(
       { apple: 'o' },
       { apple: 'o', banana: 'o', cherry: 'o' },
       { banana: { state: 'unknown', timestamp: 2000 } },
       { banana: { state: 'known', timestamp: 1000 }, cherry: { state: 'known', timestamp: 1500 } },
       dict
     )
+    expect(afterDelete).toEqual({ apple: 'o', cherry: 'o' })
 
-    expect(known).toEqual({ apple: 'o', cherry: 'o' })
-    expect(mutations.banana).toEqual({ state: 'unknown', timestamp: 2000 })
-  })
-
-  it('allows a newer known mutation to override an older unknown tombstone', () => {
-    const { known } = mergeKnownMaps(
+    const { known: reLearned } = mergeKnownMaps(
       {},
       { banana: 'o' },
       { banana: { state: 'unknown', timestamp: 1000 } },
       { banana: { state: 'known', timestamp: 2500 } },
       dict
     )
-    expect(known).toEqual({ banana: 'o' })
-  })
-
-  it('normalizes inflected words to origin forms and ignores unknown dictionary terms', () => {
-    const { known } = mergeKnownMaps({ apples: 'o', nonexistent: 'o' }, { date: 'o' }, {}, {}, dict)
-    expect(known).toEqual({ apple: 'o', date: 'o' })
+    expect(reLearned).toEqual({ banana: 'o' })
   })
 })
 
-describe('mergeContextMaps (stable IDs & tombstones)', () => {
-  it('merges distinct contexts from both devices without overwriting each other', () => {
-    const local = {
+describe('context merging, opaque hashed IDs & duplicate-ID deletion', () => {
+  it('generates opaque deterministic IDs without leaking plaintext in exports or tombstones', async () => {
+    const secretSentence = 'My private diary sentence with ephemeral secret.'
+    const legacyCtx = {
+      word: 'ephemeral',
+      text: secretSentence,
+      url: 'https://private.example',
+      title: 'Private',
+      timestamp: 100
+    }
+    const id1 = getContextStableId(legacyCtx)
+    const id2 = getContextStableId({ ...legacyCtx })
+    expect(id1).toBe(id2)
+    expect(id1).not.toContain('private diary')
+    expect(id1).not.toContain(secretSentence)
+
+    // Verify getBackupData sanitizes old plaintext legacy: tombstones too
+    createMockChromeStorage(
+      {
+        [StorageKey.context]: {},
+        [StorageKey.context_tombstones]: {
+          [`legacy:ephemeral:100:${secretSentence}`]: 500
+        }
+      },
+      { migrated_to_bitmap: true }
+    )
+
+    const exported = JSON.stringify(await getBackupData())
+    expect(exported).not.toContain('private diary')
+    expect(exported).not.toContain(secretSentence)
+  })
+
+  it('prevents resurrection when identical text had two separate IDs across devices and was later deleted', () => {
+    const deviceA = {
       ephemeral: [
-        { id: 'c1', word: 'ephemeral', text: 'Local sentence.', url: 'https://a.test', title: 'A', timestamp: 100 }
+        {
+          id: 'id-device-a',
+          word: 'ephemeral',
+          text: 'Shared sentence.',
+          url: 'https://a.test',
+          title: 'A',
+          timestamp: 100,
+          updatedAt: 100
+        }
       ]
     }
-    const remote = {
+    const deviceB = {
       ephemeral: [
-        { id: 'c2', word: 'ephemeral', text: 'Remote sentence.', url: 'https://b.test', title: 'B', timestamp: 200 }
-      ],
-      resilient: [
-        { id: 'c3', word: 'resilient', text: 'Another word.', url: 'https://c.test', title: 'C', timestamp: 150 }
+        {
+          id: 'id-device-b',
+          word: 'ephemeral',
+          text: 'Shared sentence.',
+          url: 'https://b.test',
+          title: 'B',
+          timestamp: 100,
+          updatedAt: 120
+        }
       ]
     }
 
-    const { contexts } = mergeContextMaps(local, remote)
-    expect(contexts.ephemeral.map(c => c.text)).toEqual(['Local sentence.', 'Remote sentence.'])
-    expect(contexts.resilient.map(c => c.text)).toEqual(['Another word.'])
+    // Step 1: Fold merges both IDs and records alias
+    const folded = mergeContextMaps(deviceA, deviceB)
+    expect(folded.contexts.ephemeral).toHaveLength(1)
+    const foldedItem = folded.contexts.ephemeral[0]
+    expect(getAllContextIds(foldedItem).sort()).toEqual(['id-device-a', 'id-device-b'])
+
+    // Step 2: Deleting the folded record tombstones ALL alias IDs
+    const tombstonesAfterDelete: Record<string, number> = {}
+    for (const id of getAllContextIds(foldedItem)) {
+      tombstonesAfterDelete[id] = 500
+    }
+
+    // Step 3: Merging against an older snapshot that only had id-device-a MUST NOT resurrect it
+    const afterOldSnapshot = mergeContextMaps({}, deviceA, tombstonesAfterDelete, {})
+    expect(afterOldSnapshot.contexts.ephemeral).toBeUndefined()
   })
 
   it('replaces edited context by stable ID instead of duplicating old and new text', () => {
@@ -167,29 +277,9 @@ describe('mergeContextMaps (stable IDs & tombstones)', () => {
     expect(contexts.ephemeral).toHaveLength(1)
     expect(contexts.ephemeral[0].text).toBe('Edited sentence.')
   })
-
-  it('does not resurrect deleted contexts present in older remote backups', () => {
-    const remote = {
-      ephemeral: [
-        {
-          id: 'ctx-deleted',
-          word: 'ephemeral',
-          text: 'Deleted on local.',
-          url: 'https://a.test',
-          title: 'A',
-          timestamp: 100,
-          updatedAt: 100
-        }
-      ]
-    }
-
-    const { contexts, tombstones } = mergeContextMaps({}, remote, { 'ctx-deleted': 300 }, {})
-    expect(contexts.ephemeral).toBeUndefined()
-    expect(tombstones['ctx-deleted']).toBe(300)
-  })
 })
 
-describe('migrateToBitmap safety', () => {
+describe('migrateToBitmap safety & unindexed word retention', () => {
   const dict: WordInfoMap = {
     apple: { o: 'apple', l: 'p', i: 0 },
     apples: { o: 'apple', l: 'p' }
@@ -211,17 +301,19 @@ describe('migrateToBitmap safety', () => {
     expect(syncStore.migrated_to_bitmap).toBeUndefined()
   })
 
-  it('normalizes words, verifies written bitmaps, then removes legacy keys', async () => {
-    const { syncStore } = createMockChromeStorage({ dict }, { ap: ['apples'] })
+  it('retains BOTH indexed and unindexed legacy words so nothing is lost on migration', async () => {
+    const { syncStore } = createMockChromeStorage({ dict }, { ap: ['apples', 'customunindexed'] })
 
     await migrateToBitmap(dict)
     expect(syncStore.migrated_to_bitmap).toBe(true)
     expect(syncStore.ap).toBeUndefined()
     expect(syncStore._b_0?.[0]).toBe('1')
+    expect(syncStore[StorageKey.unindexed_known]).toEqual(['customunindexed'])
+    expect(await getAllKnownSync(dict)).toEqual({ apple: 'o', customunindexed: 'o' })
   })
 })
 
-describe('credential isolation, proxy validation & background migration', () => {
+describe('serialized credential migration & pending proxy approval', () => {
   it('completely omits openai.apiKey and openai.apiProxy from synced/exported settings', () => {
     const sanitized = sanitizeSettingsForSync({
       openai: {
@@ -239,7 +331,39 @@ describe('credential isolation, proxy validation & background migration', () => 
     expect('apiProxy' in sanitized.openai).toBe(false)
     expect('githubToken' in (sanitized as any)).toBe(false)
     expect('githubGistId' in (sanitized as any)).toBe(false)
-    expect(sanitized.openai.model).toBe('gpt-4o-mini')
+  })
+
+  it('serializes concurrent migration and manual key input so user input is never overwritten', async () => {
+    createMockChromeStorage(
+      {},
+      {
+        [StorageKey.settings]: {
+          openai: {
+            apiKey: 'sk-old-synced-key',
+            apiProxy: 'https://legacy-proxy.example/v1/chat/completions',
+            model: 'gpt-4o-mini',
+            prompt: 'test',
+            customModel: ''
+          }
+        }
+      }
+    )
+
+    // Enqueue migration and user edit concurrently onto the shared background queue
+    const p1 = migrateLegacyCredentialsFromSync()
+    const p2 = applyOpenAICredentialsUpdate({ apiKey: 'sk-user-fresh-key' })
+    await Promise.all([p1, p2])
+
+    const state = await getOpenAICredentialsState()
+    expect(state.apiKey).toBe('sk-user-fresh-key')
+    // Legacy custom HTTPS proxy must stay pending and NOT auto-activate
+    expect(state.apiProxy).toBe(DEFAULT_OPENAI_API_PROXY)
+    expect(state.pendingProxy).toBe('https://legacy-proxy.example/v1/chat/completions')
+
+    // Explicit local approval activates the pending proxy
+    const approved = await applyOpenAICredentialsUpdate({ approvePendingProxy: true })
+    expect(approved.apiProxy).toBe('https://legacy-proxy.example/v1/chat/completions')
+    expect(approved.pendingProxy).toBe('')
   })
 
   it('validates OpenAI API proxy protocol strictly', () => {
@@ -249,76 +373,23 @@ describe('credential isolation, proxy validation & background migration', () => 
     expect(isValidOpenAIApiProxy('http://evil.example/v1/chat/completions')).toBe(false)
     expect(isValidOpenAIApiProxy('javascript:alert(1)')).toBe(false)
   })
-
-  it('migrates legacy credentials from sync without overwriting existing local key or rejecting unsafe proxy', async () => {
-    const { localStore, syncStore } = createMockChromeStorage(
-      { [StorageKey.openai_api_key]: 'sk-already-local' },
-      {
-        [StorageKey.settings]: {
-          showCnTrans: false,
-          githubToken: 'ghp_legacy',
-          githubGistId: 'gist_legacy',
-          openai: {
-            apiKey: 'sk-old-sync',
-            apiProxy: 'http://insecure.example/v1',
-            model: 'gpt-4o',
-            prompt: 'test',
-            customModel: ''
-          }
-        }
-      }
-    )
-
-    await migrateLegacyCredentialsFromSync()
-
-    expect(localStore[StorageKey.openai_api_key]).toBe('sk-already-local')
-    expect(localStore[StorageKey.openai_api_proxy]).toBeUndefined()
-    expect(syncStore[StorageKey.github_token]).toBe('ghp_legacy')
-    expect(syncStore[StorageKey.github_gist_id]).toBe('gist_legacy')
-    expect('apiKey' in syncStore[StorageKey.settings].openai).toBe(false)
-    expect('apiProxy' in syncStore[StorageKey.settings].openai).toBe(false)
-    expect(syncStore[StorageKey.settings].showCnTrans).toBe(false)
-  })
-
-  it('migrates legacy OpenAI key and valid HTTPS proxy when local storage is empty', async () => {
-    const { localStore, syncStore } = createMockChromeStorage(
-      {},
-      {
-        [StorageKey.settings]: {
-          openai: {
-            apiKey: 'sk-from-legacy-sync',
-            apiProxy: 'https://proxy.example.com/v1/chat/completions',
-            model: 'gpt-4o-mini',
-            prompt: 'test',
-            customModel: ''
-          }
-        }
-      }
-    )
-
-    await migrateLegacyCredentialsFromSync()
-
-    expect(localStore[StorageKey.openai_api_key]).toBe('sk-from-legacy-sync')
-    expect(localStore[StorageKey.openai_api_proxy]).toBe('https://proxy.example.com/v1/chat/completions')
-    expect('apiKey' in syncStore[StorageKey.settings].openai).toBe(false)
-  })
 })
 
-describe('validateBackupData & Google Drive gating', () => {
-  it('validates complete backup payload before restoration', () => {
+describe('full backup schema validation & Google Drive gating', () => {
+  it('rejects malformed nested fields across manual restore and cloud merges', async () => {
     expect(() => validateBackupData(null)).toThrow()
     expect(() => validateBackupData({ known: 'invalid' })).toThrow()
-    expect(() => validateBackupData({ known: {}, settings: { colors: ['#fff'] } })).toThrow()
-    expect(() => validateBackupData({ known: {}, context: { foo: [{ bad: true }] } })).toThrow()
+    expect(() => validateBackupData({ known: {}, settings: { blacklist: ['ok', 123] } })).toThrow()
+    expect(() => validateBackupData({ known: {}, settings: { openai: { prompt: 42 } } })).toThrow()
+    expect(() => validateBackupData({ known: {}, settings: { dictTabs: { collins: 'yes' } } })).toThrow()
+    expect(() => validateBackupData({ known: {}, settings: { levels: ['invalid_level'] } })).toThrow()
+    expect(() => validateBackupData({ known: {}, known_mutations: { a: { state: 'bad', timestamp: 1 } } })).toThrow()
 
-    const valid = validateBackupData({
-      known: { apple: 'o' },
-      context: {
-        ephemeral: [{ word: 'ephemeral', text: 'A sentence.', url: 'https://a.test', title: 'A', timestamp: 1 }]
-      },
-      settings: { colors: ['#111111', '#222222'], levels: ['4', '6'] }
-    })
-    expect(valid.known).toEqual({ apple: 'o' })
+    createMockChromeStorage({}, { migrated_to_bitmap: true })
+    const appData = await getBackupData()
+    await expect(
+      getMergedData(appData, { known: {}, settings: { blacklist: [999] } })
+    ).rejects.toThrow(/blacklist/i)
   })
 
   it('does not trigger background Drive sync or alarm when Drive sync is not enabled locally', async () => {

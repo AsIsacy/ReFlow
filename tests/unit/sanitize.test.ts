@@ -53,35 +53,20 @@ describe('sanitizeHtml', () => {
     expect(clean).toContain('data:image/png;base64,iVBORw0KGgo=')
   })
 
-  it('scopes allowed styles inside .__dict_container and strips remote CSS fetches & host selectors', () => {
+  it('unconditionally strips all remote <style> tags including image-set() and layout overrides', () => {
     const input = `
       <style>
-        @import url("https://evil.example/a.css");
-        @font-face { font-family: evil; src: url("https://evil.example/f.woff2"); }
+        .lr_container { background-image: image-set("https://evil.example/track.png" 1x); position: fixed; }
         :host { display: none; }
-        .word_card .toolbar { display: none; }
-        .lr_container { color: red; background: url("https://evil.example/bg.png"); position: fixed; width: expression(1); font-weight: bold; }
       </style>
       <div class="lr_container">ok</div>
     `
 
-    const withoutStyles = sanitizeHtml(input)
-    expect(withoutStyles).not.toContain('<style')
-    expect(withoutStyles).toContain('ok')
-
-    const withStyles = sanitizeHtml(input, { allowStyles: true })
-    expect(withStyles).toContain('<style>')
-    expect(withStyles).toContain('.__dict_container {')
-    expect(withStyles).toContain('.lr_container')
-    expect(withStyles).toContain('color: red')
-    expect(withStyles).toContain('font-weight: bold')
-    expect(withStyles).not.toContain('@import')
-    expect(withStyles).not.toContain('@font-face')
-    expect(withStyles).not.toContain('url(')
-    expect(withStyles).not.toContain('expression(')
-    expect(withStyles).not.toContain(':host')
-    expect(withStyles).not.toContain('.word_card')
-    expect(withStyles).not.toContain('position: fixed')
+    const clean = sanitizeHtml(input)
+    expect(clean).not.toContain('<style')
+    expect(clean).not.toContain('image-set')
+    expect(clean).not.toContain('evil.example')
+    expect(clean).toContain('<div class="lr_container">ok</div>')
   })
 
   it('preserves safe SVG pie-chart attributes while stripping unsafe paint URLs and handlers', () => {
