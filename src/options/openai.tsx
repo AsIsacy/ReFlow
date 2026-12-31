@@ -1,11 +1,19 @@
-import { Show } from 'solid-js'
+import { createSignal, Show } from 'solid-js'
 import { settings, setSetting } from '../lib'
+import { getOpenAIApiKey, setOpenAIApiKey } from '../lib/settings'
 
 export const OpenAISetting = () => {
+  const [apiKey, setApiKey] = createSignal('')
+  const [showApiKey, setShowApiKey] = createSignal(false)
+
+  getOpenAIApiKey().then(key => {
+    if (key) setApiKey(key)
+  })
+
   const onApiKeyChange = (e: Event) => {
     const target = e.target as HTMLInputElement
-    const openai = settings().openai
-    setSetting('openai', { ...openai, apiKey: target.value })
+    setApiKey(target.value)
+    setOpenAIApiKey(target.value)
   }
 
   const onApiProxyChange = (e: Event) => {
@@ -61,12 +69,23 @@ export const OpenAISetting = () => {
               oninput={onCustomModelChange}
             />
           )}
-          <textarea
-            placeholder="input your openai apikey"
-            class="textarea textarea-bordered textarea-lg w-full h-24 max-w-xs text-xs leading-5"
-            value={settings().openai.apiKey}
-            oninput={onApiKeyChange}
-          />
+          <div class="join w-full max-w-xs">
+            <input
+              type={showApiKey() ? 'text' : 'password'}
+              autocomplete="off"
+              placeholder="input your openai apikey"
+              class="input input-bordered input-sm join-item w-full text-xs"
+              value={apiKey()}
+              oninput={onApiKeyChange}
+            />
+            <button
+              type="button"
+              class="btn btn-sm join-item text-xs"
+              onclick={() => setShowApiKey(!showApiKey())}
+            >
+              {showApiKey() ? 'Hide' : 'Show'}
+            </button>
+          </div>
           <textarea
             placeholder="custom your prompt"
             class="textarea textarea-bordered textarea-lg w-full h-24 max-w-xs text-xs leading-5"
@@ -75,7 +94,7 @@ export const OpenAISetting = () => {
           />
           <textarea
             placeholder="custom openai api proxy"
-            class="textarea textarea-bordered textarea-lg w-full max-w-xs text-xs leading-5"
+            class="textarea textarea-bordered textarea-lg w-full h-24 max-w-xs text-xs leading-5"
             value={settings().openai.apiProxy}
             oninput={onApiProxyChange}
           />

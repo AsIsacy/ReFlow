@@ -24,6 +24,7 @@ export const Backup = () => {
   const [latestGistSyncTime, setLatestGistSyncTime] = createSignal(0)
   const [gistSyncFailedMessage, setGistSyncFailedMessage] = createSignal('')
   const [githubToken, setGithubToken] = createSignal('')
+  const [showGithubToken, setShowGithubToken] = createSignal(false)
   const [githubGistId, setGithubGistId] = createSignal('')
 
   const onGDriveTokenInput = (e: Event) => {
@@ -153,7 +154,7 @@ export const Backup = () => {
       [StorageKey.context]: json[StorageKey.context] ?? {},
       [StorageKey.context_update_timestamp]: updateTime
     })
-    syncUpKnowns(Object.keys(json[StorageKey.known] ?? {}), json[StorageKey.known], updateTime)
+    await syncUpKnowns(Object.keys(json[StorageKey.known] ?? {}), json[StorageKey.known], updateTime)
     await resotreSettings(json[StorageKey.settings])
   }
 
@@ -252,13 +253,23 @@ export const Backup = () => {
         <div class="divider">OR</div>
 
         <div class="grid gap-4 mt-1 mb-2">
-          <input
-            type="text"
-            class="input input-bordered text-sm"
-            placeholder="Github Token"
-            value={githubToken()}
-            oninput={onGithubTokenInput}
-          />
+          <div class="join w-full">
+            <input
+              type={showGithubToken() ? 'text' : 'password'}
+              autocomplete="off"
+              class="input input-bordered join-item w-full text-sm"
+              placeholder="Github Token"
+              value={githubToken()}
+              oninput={onGithubTokenInput}
+            />
+            <button
+              type="button"
+              class="btn join-item text-xs"
+              onclick={() => setShowGithubToken(!showGithubToken())}
+            >
+              {showGithubToken() ? 'Hide' : 'Show'}
+            </button>
+          </div>
           <input
             type="text"
             class="input input-bordered text-sm"

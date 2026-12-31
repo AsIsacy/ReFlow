@@ -95,13 +95,14 @@ test.describe('Test extension', () => {
 
   test('display card', async ({ page }) => {
     await loadLocalHTML(page)
-    // waiting for word highlight
-    await new Promise(resolve => setTimeout(resolve, 2000))
+    await expect
+      .poll(async () => (await getUnknownHighlightStats(page, 'wonderland')).count, { timeout: 10000 })
+      .toBeGreaterThan(0)
     await page.getByText(' wonderland ').first().hover()
 
     const containerElement = page.locator('css=wh-root .word_card')
     await expect(containerElement).toBeVisible()
-    expect(await containerElement.evaluate(containerElement => containerElement?.className)).toContain('card_visible')
+    await expect(containerElement).toHaveClass(/card_visible/)
   })
 
   test('option + double-click marks known word as unknown and opens card immediately', async ({ page }) => {
@@ -266,5 +267,133 @@ test.describe('Test extension', () => {
       )
     })
     expect(multiTextNodes).toEqual(['前缀 ephemeral', '<ephemeral>', ' 中间 mellifluous', '<mellifluous>', ' 后缀'])
+  })
+
+  test('stores OpenAI API key locally as password input and never in sync settings', async ({ page, extensionId }) => {
+    await page.goto(`chrome-extension://${extensionId}/src/options.html`)
+    const openaiToggle = page.locator('#openai')
+    await openaiToggle.check()
+
+    const keyInput = page.locator('input[placeholder="input your openai apikey"]')
+    await expect(keyInput).toHaveAttribute('type', 'password')
+    await keyInput.fill('sk-test-local-only-key')
+
+    await expect
+      .poll(async () => {
+        return page.evaluate(async () => {
+          const local = await chrome.storage.local.get('openai_api_key')
+          const sync = await chrome.storage.sync.get('settings')
+          return {
+            localKey: local.openai_api_key ?? '',
+            syncKey: sync.settings?.openai?.apiKey ?? ''
+          }
+        })
+      })
+      .toEqual({
+        localKey: 'sk-test-local-only-key',
+        syncKey: ''
+      })
+
+    const toggleBtn = keyInput.locator('xpath=following-sibling::button')
+    await toggleBtn.click()
+    await expect(keyInput).toHaveAttribute('type', 'text')
+  })
+
+  test('card does not swallow unbound keys and Zen mode toggles word exclusion cleanly', async ({ context, page }) => {
+    await loadLocalHTML(page)
+    await expect
+      .poll(async () => (await getUnknownHighlightStats(page, 'wonderland')).count, { timeout: 10000 })
+      .toBeGreaterThan(0)
+
+    const point = await getWordPoint(page, '#pg-title-no-subtitle', 'wonderland')
+    const card = page.locator('css=wh-root .word_card')
+    await page.mouse.move(point.x, point.y)
+    await expect(card).toHaveClass(/card_visible/)
+
+    // Save-context icon should use un-filled star before saving
+    const saveImg = page.locator('css=wh-root .word_card .toolbar button[title="save context"] img')
+    await expect(saveImg).toHaveAttribute('src', /icons\/star\.png$/)
+
+    // Unbound keys (e.g. Space / j) must NOT be prevented while card is visible
+    const prevented = await page.evaluate(() => {
+      let spacePrevented = true
+      let jPrevented = true
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === ' ') spacePrevented = e.defaultPrevented
+        if (e.key === 'j') jPrevented = e.defaultPrevented
+      }
+      document.addEventListener('keydown', onKey)
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', cancelable: true, bubbles: true }))
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', cancelable: true, bubbles: true }))
+      document.removeEventListener('keydown', onKey)
+      return { spacePrevented, jPrevented }
+    })
+    expect(prevented).toEqual({ spacePrevented: false, jPrevented: false })
+
+    // Save context and verify icon switches to filled-star.png
+    await page.keyboard.press('s')
+    await expect(saveImg).toHaveAttribute('src', /icons\/filled-star\.png$/)
+
+    // Close card and test Zen mode Cmd/Ctrl+Click toggle on & off
+    await page.keyboard.press('Escape')
+    await expect(card).not.toHaveClass(/card_visible/)
+
+    let [background] = context.serviceWorkers()
+    if (!background) background = await context.waitForEvent('serviceworker')
+    await background.evaluate(async () => {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+      if (!tab?.id) throw new Error('Missing active tab')
+      await chrome.tabs.sendMessage(tab.id, { action: 'toggle_zen_mode' })
+    })
+    const zenWord = page.locator('css=wh-root .__zen_mode .zen_words span').first()
+    await expect(zenWord).toBeVisible()
+    await zenWord.click({ modifiers: ['Control'] })
+    await expect(zenWord).toHaveClass(/__excluded/)
+    await zenWord.click({ modifiers: ['Control'] })
+    await expect(zenWord).not.toHaveClass(/__excluded/)
+  })
+
+  test('toggling site blacklist disables and re-enables highlighting immediately without reload', async ({
+    context,
+    page
+  }) => {
+    await page.route('https://reflow-test.example/article', async route => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/html',
+        body: '<!doctype html><html><body><p>The ephemeral mellifluous wonderland persisted.</p></body></html>'
+      })
+    })
+
+    await page.goto('https://reflow-test.example/article')
+    await expect
+      .poll(async () => (await getUnknownHighlightStats(page, 'ephemeral')).count, { timeout: 10000 })
+      .toBeGreaterThan(0)
+    await expect(page.locator('w-mark-t[data-word="ephemeral"]')).toHaveCount(1, { timeout: 5000 })
+
+    let [background] = context.serviceWorkers()
+    if (!background) background = await context.waitForEvent('serviceworker')
+
+    await background.evaluate(async () => {
+      const { settings } = await chrome.storage.sync.get('settings')
+      await chrome.storage.sync.set({
+        settings: { ...(settings ?? {}), blacklist: ['reflow-test.example'] }
+      })
+    })
+
+    await expect.poll(async () => (await getUnknownHighlightStats(page, 'ephemeral')).count).toBe(0)
+    await expect(page.locator('w-mark-t')).toHaveCount(0)
+
+    await background.evaluate(async () => {
+      const { settings } = await chrome.storage.sync.get('settings')
+      await chrome.storage.sync.set({
+        settings: { ...(settings ?? {}), blacklist: [] }
+      })
+    })
+
+    await expect
+      .poll(async () => (await getUnknownHighlightStats(page, 'ephemeral')).count, { timeout: 10000 })
+      .toBeGreaterThan(0)
+    await expect(page.locator('w-mark-t[data-word="ephemeral"]')).toHaveCount(1, { timeout: 5000 })
   })
 })

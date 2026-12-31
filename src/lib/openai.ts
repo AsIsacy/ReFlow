@@ -1,13 +1,15 @@
 import { safeEmphasizeWordInText } from './index'
-import { DEFAULT_SETTINGS, settings } from './settings'
+import { DEFAULT_SETTINGS, getOpenAIApiKey, settings } from './settings'
 
-function getHeaders() {
-  const apiKey = settings().openai.apiKey
+async function getHeaders() {
+  const apiKey = (await getOpenAIApiKey()) || settings().openai.apiKey
+  if (!apiKey) {
+    throw new Error('Missing OpenAI API key. Please set your API key in the extension settings.')
+  }
   return new Headers({ Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' })
 }
 
 export async function explainWord(word: string, context: string, model: string) {
-  const headers = await getHeaders()
   const promptTemplate = settings().openai.prompt ?? DEFAULT_SETTINGS.openai.prompt
   const prompt = promptTemplate.replace('${word}', word).replace('${context}', context)
 
@@ -18,6 +20,7 @@ export async function explainWord(word: string, context: string, model: string) 
   }
 
   try {
+    const headers = await getHeaders()
     const url = settings().openai.apiProxy || DEFAULT_SETTINGS.openai.apiProxy
     const res = await fetch(url, {
       method: 'POST',

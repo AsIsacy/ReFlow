@@ -2,9 +2,10 @@ import './index.css'
 import cardStyles from './card.css?inline'
 import { createSignal, createEffect, Show, For, Switch, Match, batch, onMount, onCleanup } from 'solid-js'
 import { customElement } from 'solid-element'
-import { classes, Messages, WordContext } from '../constant'
+import { classes, Messages, StorageKey, WordContext } from '../constant'
 import {
   init as highlightInit,
+  disableHighlight,
   unknownHL,
   contextHL,
   getRangeWord,
@@ -62,17 +63,48 @@ export const WhCard = customElement('wh-card', () => {
   let scrollPositions: Record<string, number> = {}
   let dictContainerRef: HTMLDivElement | undefined
 
-  onMount(() => {
-    readBlacklist().then(async blacklist => {
-      try {
-        if (isMatchURLPattern(blacklist, location.host)[0] || isMatchURLPattern(blacklist, top?.location.host)[0])
-          return
-      } catch (e) {
-        // do nothing, some times the frame is cross origin, and will throw error for `top.location.host`
+  const isSiteBlacklisted = (blacklist: string[]) => {
+    try {
+      return isMatchURLPattern(blacklist, location.host)[0] || isMatchURLPattern(blacklist, top?.location.host)[0]
+    } catch {
+      return isMatchURLPattern(blacklist, location.host)[0]
+    }
+  }
+
+  const syncSiteEnabledState = async (blacklist: string[]) => {
+    if (isSiteBlacklisted(blacklist)) {
+      disableHighlight()
+      unbindEvents()
+      hidePopupDelay(0)
+      setZenMode(false)
+      return
+    }
+    await highlightInit()
+    bindEvents()
+  }
+
+  const onStorageChanged = (changes: { [key: string]: chrome.storage.StorageChange }, namespace: string) => {
+    if (namespace === 'sync' && changes[StorageKey.settings]) {
+      const oldBlacklist = changes[StorageKey.settings].oldValue?.blacklist ?? []
+      const newBlacklist = changes[StorageKey.settings].newValue?.blacklist ?? []
+      if (JSON.stringify(oldBlacklist) !== JSON.stringify(newBlacklist)) {
+        syncSiteEnabledState(Array.isArray(newBlacklist) ? newBlacklist : [])
       }
-      await highlightInit()
-      bindEvents()
+    }
+  }
+
+  const onRuntimeMessage = (msg: any) => {
+    if (msg?.action === 'toggle_zen_mode') {
+      toggleZenMode()
+    }
+  }
+
+  onMount(() => {
+    readBlacklist().then(blacklist => {
+      syncSiteEnabledState(blacklist)
     })
+    chrome.storage.onChanged.addListener(onStorageChanged)
+    chrome.runtime.onMessage.addListener(onRuntimeMessage)
   })
 
   createEffect(() => {
@@ -179,10 +211,25 @@ export const WhCard = customElement('wh-card', () => {
     scrollPositions[adapterName()] = scrollTop
   }
 
+  const isEditableTarget = (e: KeyboardEvent) => {
+    const active = (e.composedPath?.()[0] ?? e.target ?? document.activeElement) as HTMLElement | null
+    if (!active) return false
+    const tag = active.tagName?.toUpperCase()
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || active.isContentEditable
+  }
+
   const onKeydown = (e: KeyboardEvent) => {
     const container = dictContainerRef!
     if (isCardVisible() && !isEditingContext()) {
       if (!e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+        if (e.key === 'Escape') {
+          hidePopupDelay(0)
+          e.preventDefault()
+          return
+        }
+        if (isEditableTarget(e)) return
+
+        let handled = false
         if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
           const selector = getDictAdapter().sectionSelector
           if (!selector) return
@@ -201,6 +248,7 @@ export const WhCard = customElement('wh-card', () => {
               container.scrollTop = sections[firstInViewportIndex + 1].offsetTop - rootMargin
             }
           }
+          handled = true
         }
         if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Tab') {
           if (e.key === 'ArrowLeft') {
@@ -209,17 +257,19 @@ export const WhCard = customElement('wh-card', () => {
           if (e.key === 'ArrowRight' || e.key === 'Tab') {
             setTabIndex(tabIndex() < tabCount() ? tabIndex() + 1 : 0)
           }
-        }
-        if (e.key === 'Escape') {
-          hidePopupDelay(0)
+          handled = true
         }
         if (e.key === 'a') {
           onKnown(e)
+          handled = true
         }
         if (e.key === 's') {
           onAddContext(e)
+          handled = true
         }
-        e.preventDefault()
+        if (handled) {
+          e.preventDefault()
+        }
       }
     }
   }
@@ -227,6 +277,8 @@ export const WhCard = customElement('wh-card', () => {
   document.addEventListener('keydown', onKeydown)
 
   onCleanup(() => {
+    chrome.storage.onChanged.removeListener(onStorageChanged)
+    chrome.runtime.onMessage.removeListener(onRuntimeMessage)
     document.removeEventListener('keydown', onKeydown)
     unbindEvents()
   })
@@ -254,7 +306,7 @@ export const WhCard = customElement('wh-card', () => {
           </button>
           <button onclick={onAddContext} disabled={inWordContexts() || dictHistory().length > 1} title="save context">
             <img
-              src={chrome.runtime.getURL(!inWordContexts() ? 'icons/filled-star.png' : 'icons/filled-star.png')}
+              src={chrome.runtime.getURL(inWordContexts() ? 'icons/filled-star.png' : 'icons/star.png')}
               alt="save"
             />
           </button>
@@ -342,7 +394,7 @@ export function ZenMode() {
     if (e.metaKey || e.ctrlKey) {
       const word = node.dataset.word!
       if (zenExcludeWords().includes(word)) {
-        setZenExcludeWords(zenExcludeWords().filter(w => w !== curWord()))
+        setZenExcludeWords(zenExcludeWords().filter(w => w !== word))
       } else {
         setZenExcludeWords([...zenExcludeWords(), word])
       }
@@ -475,7 +527,7 @@ function ContextList(props: { contexts: WordContext[] }) {
       }
     >
       <div class="contexts">
-        <For each={props.contexts.reverse()}>
+        <For each={[...props.contexts].reverse()}>
           {(context: WordContext) => {
             const highlightedContext = safeEmphasizeWordInText(context.text, allTensionWords().join('|'))
             let link =
@@ -528,7 +580,7 @@ function getCardNode() {
 }
 
 const isCardVisible = () => {
-  return getCardNode().classList.contains('card_visible')
+  return !!getCardNode()?.classList.contains('card_visible')
 }
 
 const playAudio = (node: HTMLElement, e?: MouseEvent) => {
@@ -560,6 +612,7 @@ function hidePopupDelay(ms: number) {
   clearTimerHideRef()
   timerHideRef = window.setTimeout(() => {
     const cardNode = getCardNode()
+    if (!cardNode) return
     cardNode.classList.remove('card_visible')
     cardNode.inert = true
     setDictHistory([])
@@ -790,7 +843,11 @@ function onKeyUp(e: KeyboardEvent) {
   }
 }
 
+let isEventsBound = false
+
 function bindEvents() {
+  if (isEventsBound) return
+  isEventsBound = true
   document.addEventListener('mousemove', preMouseMove)
   document.addEventListener('keydown', onKeyDown)
   document.addEventListener('keyup', onKeyUp)
@@ -801,6 +858,8 @@ function bindEvents() {
 }
 
 function unbindEvents() {
+  if (!isEventsBound) return
+  isEventsBound = false
   document.removeEventListener('mousemove', preMouseMove)
   document.removeEventListener('keydown', onKeyDown)
   document.removeEventListener('keyup', onKeyUp)

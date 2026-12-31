@@ -22,9 +22,12 @@ CSS.highlights.set('wh-context', contextHL)
 let wordsKnown: WordMap = {}
 let fullDict: WordInfoMap = {}
 let dict: WordInfoMap = {}
+let originToFormsMap = new Map<string, string[]>()
 let contexts: ContextMap = {}
 let highlightContainerMap = new WeakMap<Node, Set<Range>>()
 let highlightContainerMapKeys = new Set<Node>()
+let domObserver: MutationObserver | null = null
+let bgMessageListener: ((msg: any) => void) | null = null
 
 export const [zenExcludeWords, setZenExcludeWords] = createSignal<string[]>([])
 export const [wordContexts, setWordContexts] = createSignal<WordContext[]>([])
@@ -338,9 +341,35 @@ function clearTextNodeHighlights(textNode: Text) {
   }
 }
 
-const intersectionObserver = new IntersectionObserver(entries => {
-  entries.forEach(
-    entry => {
+function cleanupDisconnectedHighlights() {
+  for (const node of Array.from(highlightContainerMapKeys)) {
+    if (!node.isConnected) {
+      const ranges = highlightContainerMap.get(node)
+      ranges?.forEach(r => {
+        unknownHL.delete(r)
+        contextHL.delete(r)
+        r.detach()
+      })
+      highlightContainerMap.delete(node)
+      highlightContainerMapKeys.delete(node)
+      if (node instanceof Element) {
+        intersectionObserver.unobserve(node)
+      }
+    }
+  }
+
+  transObjects = transObjects.filter(obj => {
+    if (!obj.range.startContainer.isConnected) {
+      obj.range.detach()
+      return false
+    }
+    return true
+  })
+}
+
+const intersectionObserver = new IntersectionObserver(
+  entries => {
+    entries.forEach(entry => {
       const el = entry.target as HTMLElement
 
       if (entry.isIntersecting || entry.intersectionRatio > 0) {
@@ -402,10 +431,10 @@ const intersectionObserver = new IntersectionObserver(entries => {
           }
         }
       }
-    },
-    { rootMargin: '50vh 0 50vh 0', threshold: 0 }
-  )
-})
+    })
+  },
+  { rootMargin: '50% 0px 50% 0px', threshold: 0 }
+)
 
 function hasExistingHighlight(pNode: Element, node: CharacterData, startOffset: number, endOffset: number): boolean {
   const ranges = highlightContainerMap.get(pNode)
@@ -511,9 +540,24 @@ async function waitForDictPrepare(): Promise<WordMap> {
   })
 }
 
+function buildOriginToFormsIndex(wordDict: WordInfoMap) {
+  const index = new Map<string, string[]>()
+  for (const [w, info] of Object.entries(wordDict)) {
+    const origin = info.o
+    let list = index.get(origin)
+    if (!list) {
+      list = []
+      index.set(origin, list)
+    }
+    list.push(w)
+  }
+  return index
+}
+
 async function readStorageAndHighlight() {
   const result = await chrome.storage.local.get(['dict', StorageKey.context])
   fullDict = result.dict || (await waitForDictPrepare())
+  originToFormsMap = buildOriginToFormsIndex(fullDict)
   dict = await getSelectedDicts(fullDict)
   wordsKnown = await getAllKnownSync()
   contexts = result[StorageKey.context] || {}
@@ -530,7 +574,9 @@ function resetHighlight() {
 }
 
 function observeDomChange() {
+  domObserver?.disconnect()
   const observer = new MutationObserver(mutations => {
+    let hasRemovedNodes = false
     mutations.forEach(mutation => {
       if (mutation.type === 'characterData') {
         if (mutation.target instanceof Text && isTextNodeValid(mutation.target)) {
@@ -561,19 +607,11 @@ function observeDomChange() {
 
         // when remove node, remove highlight range
         if (mutation.removedNodes.length > 0) {
-          let oldWhRoot: HTMLElement
+          hasRemovedNodes = true
+          let oldWhRoot: HTMLElement | undefined
           mutation.removedNodes.forEach(node => {
             if (node.nodeName === 'WH-ROOT') {
               oldWhRoot = node as HTMLElement
-            }
-            if (highlightContainerMap.has(node)) {
-              const ranges = highlightContainerMap.get(node)!
-              ranges.forEach(r => {
-                unknownHL.delete(r)
-                contextHL.delete(r)
-              })
-              highlightContainerMap.delete(node)
-              highlightContainerMapKeys.delete(node)
             }
           })
 
@@ -581,7 +619,7 @@ function observeDomChange() {
           // it uses `document.body.innerHTML` when page changes between book thumb and book contents
           // which will cause word-hunter card node removed
           // we need to clone the removed wh-root node and append to body, to make card work again
-          if (oldWhRoot!) {
+          if (oldWhRoot) {
             const whRoot = oldWhRoot.cloneNode(true)
             oldWhRoot.remove()
             document.body.appendChild(whRoot)
@@ -589,6 +627,9 @@ function observeDomChange() {
         }
       }
     })
+    if (hasRemovedNodes) {
+      cleanupDisconnectedHighlights()
+    }
   })
 
   observer.observe(document.body, {
@@ -598,6 +639,7 @@ function observeDomChange() {
     characterDataOldValue: false,
     attributes: false
   })
+  domObserver = observer
 }
 
 function getHighlightCount() {
@@ -628,6 +670,7 @@ function getPageStatistics() {
 window.__getPageStatistics = getPageStatistics
 
 window.__updateDicts = () => {
+  if (!isInited) return
   document.querySelectorAll('w-mark-t').forEach(node => {
     node.remove()
   })
@@ -639,7 +682,10 @@ window.__updateDicts = () => {
 }
 
 function listenBackgroundMessage() {
-  chrome.runtime.onMessage.addListener(msg => {
+  if (bgMessageListener) {
+    chrome.runtime.onMessage.removeListener(bgMessageListener)
+  }
+  bgMessageListener = msg => {
     const { action, word, context } = msg
     switch (action) {
       case Messages.set_known:
@@ -663,7 +709,8 @@ function listenBackgroundMessage() {
       default:
         break
     }
-  })
+  }
+  chrome.runtime.onMessage.addListener(bgMessageListener)
 }
 
 export function isWordKnownAble(word: string) {
@@ -680,10 +727,7 @@ export function getOriginForm(word: string) {
 
 export function getWordAllTenses(word: string) {
   const originWord = getOriginForm(word)
-  const words = Object.entries(fullDict)
-    .filter(([_, info]) => info.o === originWord)
-    .map(([w, _]) => w)
-  return words
+  return [...(originToFormsMap.get(originWord) ?? [originWord])]
 }
 
 export function getWordContexts(word: string) {
@@ -694,8 +738,31 @@ export function getWordContexts(word: string) {
 let isInited = false
 export async function init() {
   if (isInited) return
+  isInited = true
   await readStorageAndHighlight()
+  if (!isInited) {
+    resetHighlight()
+    return
+  }
   observeDomChange()
   listenBackgroundMessage()
-  isInited = true
+}
+
+export function disableHighlight() {
+  if (!isInited) return
+  isInited = false
+  domObserver?.disconnect()
+  domObserver = null
+  intersectionObserver.disconnect()
+  if (bgMessageListener) {
+    chrome.runtime.onMessage.removeListener(bgMessageListener)
+    bgMessageListener = null
+  }
+  document.querySelectorAll('w-mark-t').forEach(node => {
+    node.remove()
+  })
+  transObjects.forEach(obj => obj.range.detach())
+  transObjects = []
+  transAppearCache.clear()
+  resetHighlight()
 }

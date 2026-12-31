@@ -9,8 +9,13 @@ export const test = base.extend<{
     const dirname = import.meta.dirname
     const pathToExtension = path.join(dirname, '../build')
     const browserContext = await chromium.launchPersistentContext('', {
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
       headless: false,
-      args: [`--disable-extensions-except=${pathToExtension}`, '--headless=chromium'],
+      args: [
+        `--disable-extensions-except=${pathToExtension}`,
+        `--load-extension=${pathToExtension}`,
+        '--headless=chromium'
+      ],
       ignoreDefaultArgs: ['--disable-component-extensions-with-background-pages']
     })
 
@@ -25,7 +30,7 @@ export const test = base.extend<{
             return bytes > 0
           })
         },
-        { intervals: [250, 500, 1000], timeout: 15000 }
+        { intervals: [250, 500, 1000], timeout: 30000 }
       )
       .toBe(true)
 

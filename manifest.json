@@ -1,7 +1,7 @@
 {
   "name": "ReFlow - Learn English Vocabulary",
   "description": "Learn English as you browse. See inline Chinese meanings, look up unfamiliar words, and save context from web pages and YouTube.",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "manifest_version": 3,
   "icons": {
     "16": "icon.png",
@@ -31,7 +31,7 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["*.svg", "icons/*.png", "elephant.pdf"],
+      "resources": ["*.svg", "icons/*.png"],
       "matches": ["<all_urls>"]
     }
   ],

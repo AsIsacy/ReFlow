@@ -55,7 +55,8 @@ export enum StorageKey {
   'local_knowns_log' = 'local_knowns_log',
   'version' = 'version',
   'github_token' = 'github_token',
-  'github_gist_id' = 'github_gist_id'
+  'github_gist_id' = 'github_gist_id',
+  'openai_api_key' = 'openai_api_key'
 }
 
 export enum Messages {
@@ -83,10 +84,8 @@ export const invalidTags = [
   'TEXTAREA',
   'ABBR',
   'AREA',
-  'CODE',
   'PRE',
   'AUDIO',
-  'VIDEO',
   'CANVAS',
   'HEAD',
   'MAP',

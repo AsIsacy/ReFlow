@@ -33,9 +33,10 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Typecheck and build
+      - name: Typecheck, unit tests, and build
         run: |
           pnpm exec tsc --noEmit
+          pnpm test:unit
           pnpm build
 
       - name: Install Playwright Chromium

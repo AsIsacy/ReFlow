@@ -20,10 +20,11 @@ function indexBitmap2Words(bucketIndex: number, bitmap: string, indexedWords: st
   return words
 }
 
-function words2IndexBitmaps(words: string[], dict: WordInfoMap) {
+function words2IndexBitmaps(words: string[], dict?: WordInfoMap) {
   const bitmapMap: Record<string, string> = {}
+  if (!dict) return bitmapMap
   for (const word of words) {
-    const index = dict[word].i
+    const index = dict[word]?.i
     if (index !== undefined) {
       const bucket = Math.floor(index / BUCKET_SIZE)
       const itemIndex = index % BUCKET_SIZE
@@ -114,6 +115,52 @@ export async function syncUpKnowns(words: string[], knownsInMemory: WordMap, upd
   }
 }
 
+export function mergeKnownMaps(
+  localKnowns: WordMap,
+  remoteKnowns: WordMap | undefined,
+  localUpdateTime: number = 0,
+  remoteUpdateTime: number = 0,
+  dict?: WordInfoMap
+): WordMap {
+  if (!remoteKnowns) return { ...localKnowns }
+
+  const mergedKnowns: WordMap = {}
+  const lengthDiff = Math.abs(Object.keys(remoteKnowns).length - Object.keys(localKnowns).length)
+
+  if (lengthDiff < 10) {
+    if (remoteUpdateTime > localUpdateTime) {
+      Object.assign(mergedKnowns, remoteKnowns)
+    } else if (localUpdateTime > remoteUpdateTime) {
+      Object.assign(mergedKnowns, localKnowns)
+    } else {
+      Object.assign(mergedKnowns, localKnowns, remoteKnowns)
+    }
+  } else {
+    const knownsList = [localKnowns, remoteKnowns].sort((a, b) => Object.keys(a).length - Object.keys(b).length)
+    knownsList.forEach(knowns => {
+      Object.assign(mergedKnowns, knowns)
+    })
+  }
+
+  if (!dict) return mergedKnowns
+
+  const mergedOriginKnowns: WordMap = {}
+  for (const word in mergedKnowns) {
+    const origin = dict[word]?.o
+    if (origin) {
+      mergedOriginKnowns[origin] = 'o'
+    }
+  }
+  return mergedOriginKnowns
+}
+
+function areWordMapsEqual(a: WordMap, b: WordMap): boolean {
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  if (keysA.length !== keysB.length) return false
+  return keysA.every(key => key in b)
+}
+
 export async function mergeKnowns(gDriveKnowns: WordMap, gDriveUpdateTime: number = 0) {
   const KnownSynced = await getAllKnownSync()
   const syncUpdateTime = (await getSyncValue(StorageKey.knwon_update_timestamp)) ?? 0
@@ -121,70 +168,46 @@ export async function mergeKnowns(gDriveKnowns: WordMap, gDriveUpdateTime: numbe
 
   if (!gDriveKnowns) return [KnownSynced, syncUpdateTime] as const
 
-  const mergedKnowns = {}
+  const dict = (await getLocalValue(StorageKey.dict)) as WordInfoMap | undefined
+  const mergedOriginKnowns = mergeKnownMaps(KnownSynced, gDriveKnowns, syncUpdateTime, gDriveUpdateTime, dict)
 
-  const lengthDiff = Math.abs(Object.keys(gDriveKnowns).length - Object.keys(KnownSynced).length)
-
-  // if the difference is less than 10, just use the newer one
-  if (lengthDiff < 10) {
-    if (gDriveUpdateTime > syncUpdateTime) {
-      // gdrive is newer
-      Object.assign(mergedKnowns, gDriveKnowns)
-    } else if (syncUpdateTime > gDriveUpdateTime) {
-      // chrome.storage.sync is newer
-      Object.assign(mergedKnowns, KnownSynced)
-    }
-  } else {
-    // if the difference is more than 10, use the longer one
-    const knownsList = [KnownSynced, gDriveKnowns].sort((a, b) => {
-      return Object.keys(a).length - Object.keys(b).length
-    })
-
-    knownsList.forEach(knowns => {
-      Object.assign(mergedKnowns, knowns)
-    })
-  }
-
-  // only keep origin knowns, this is a clean strategy for the old version of the extension
-  const dict = (await getLocalValue(StorageKey.dict)) as WordInfoMap
-  let mergedOriginKnowns: WordMap
-  if (dict) {
-    mergedOriginKnowns = {}
-    for (const word in mergedKnowns) {
-      const origin = dict[word]?.o
-      if (origin) {
-        mergedOriginKnowns[origin] = 'o'
-      }
-    }
-  } else {
-    mergedOriginKnowns = mergedKnowns
-  }
-
-  if (Object.keys(mergedOriginKnowns).length !== Object.keys(KnownSynced).length) {
-    syncUpKnowns(Object.keys(mergedOriginKnowns), mergedOriginKnowns, mergedUpdateTime)
+  if (!areWordMapsEqual(mergedOriginKnowns, KnownSynced)) {
+    const affectedWords = Array.from(new Set([...Object.keys(KnownSynced), ...Object.keys(mergedOriginKnowns)]))
+    await syncUpKnowns(affectedWords, mergedOriginKnowns, mergedUpdateTime)
   }
 
   return [mergedOriginKnowns, mergedUpdateTime] as const
 }
 
-export async function mergeContexts(remoteContext?: ContextMap, remoteUpdateTime: number = 0) {
-  let localUpdateTime: number = (await getLocalValue(StorageKey.context_update_timestamp)) ?? 0
-  const contextLocal: ContextMap = (await getLocalValue(StorageKey.context)) ?? {}
+export function mergeContextMaps(localContexts: ContextMap, remoteContexts?: ContextMap): ContextMap {
+  if (!remoteContexts) return { ...localContexts }
 
-  let mergedContexts = contextLocal
-  let needUpdateLocal = false
-  let needUpdateRemote = false
-  let mergedUpdateTime = Date.now()
+  const merged: ContextMap = {}
+  const allWords = new Set([...Object.keys(localContexts), ...Object.keys(remoteContexts)])
 
-  if (remoteContext) {
-    if (remoteUpdateTime > localUpdateTime) {
-      mergedContexts = remoteContext
-      needUpdateLocal = true
+  for (const word of allWords) {
+    const byText = new Map<string, (typeof localContexts)[string][number]>()
+    for (const item of localContexts[word] ?? []) {
+      byText.set(item.text, item)
     }
-    if (localUpdateTime > remoteUpdateTime) {
-      needUpdateRemote = true
+    for (const item of remoteContexts[word] ?? []) {
+      const existing = byText.get(item.text)
+      if (!existing || (item.timestamp ?? 0) > (existing.timestamp ?? 0)) {
+        byText.set(item.text, item)
+      }
+    }
+    if (byText.size > 0) {
+      merged[word] = Array.from(byText.values()).sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0))
     }
   }
+
+  return merged
+}
+
+export async function mergeContexts(remoteContext?: ContextMap, _remoteUpdateTime: number = 0) {
+  const contextLocal: ContextMap = (await getLocalValue(StorageKey.context)) ?? {}
+  const mergedUpdateTime = Date.now()
+  const mergedContexts = mergeContextMaps(contextLocal, remoteContext)
 
   await chrome.storage.local.set({
     [StorageKey.context]: mergedContexts,

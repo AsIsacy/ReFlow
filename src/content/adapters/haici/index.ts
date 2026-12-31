@@ -60,11 +60,6 @@ export class HaiCiDict implements Adapter {
       el.setAttribute('data-src-mp3', 'https://audio.dict.cn/' + el.getAttribute('naudio')!)
     })
 
-    root.querySelectorAll('.sound[naudio]').forEach(el => {
-      el.classList.add('audio_play_button')
-      el.setAttribute('data-src-mp3', 'https://audio.dict.cn/' + el.getAttribute('naudio')!)
-    })
-
     root.querySelectorAll('.phonetic span:last-child .sound').forEach(el => {
       el.classList.add('amefile')
     })

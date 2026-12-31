@@ -135,12 +135,18 @@ const createAudioWindow = async (url: string) => {
 
 async function sendMessageToAllTabs<T extends Messages>(action: T, data: ProtocolMap[T]) {
   const tabs = await chrome.tabs.query({})
-  for (const tab of tabs) {
-    // Note: use chrome.tabs.sendMessage instead of sendMessage from webext-bridge
-    // because the sendMessage from webext-bridge is only send to main frame by default
-    // but we need to send message to all frames
-    chrome.tabs.sendMessage(tab.id!, { action, ...data })
-  }
+  await Promise.allSettled(
+    tabs
+      .filter(tab => tab.id !== undefined)
+      .map(tab =>
+        // Note: use chrome.tabs.sendMessage instead of sendMessage from webext-bridge
+        // because the sendMessage from webext-bridge is only send to main frame by default
+        // but we need to send message to all frames
+        chrome.tabs.sendMessage(tab.id!, { action, ...data }).catch(() => {
+          // Ignore tabs where the content script is not injected (e.g. chrome:// pages)
+        })
+      )
+  )
 }
 
 async function markWordAsUnknown(rawWord: string | undefined): Promise<void> {
@@ -162,9 +168,9 @@ onMessage(Messages.set_known, async ({ data }) => {
   const { word } = data
   knowns[word] = 'o'
   await syncUpKnowns([word], knowns, Date.now())
-  deleteContextWords([word])
+  await deleteContextWords([word])
   updateBadge(knowns)
-  sendMessageToAllTabs(Messages.set_known, { word })
+  await sendMessageToAllTabs(Messages.set_known, { word })
   triggerSyncJob()
 })
 
@@ -174,9 +180,9 @@ onMessage(Messages.set_all_known, async ({ data }) => {
   const addedWords = words.reduce((acc: WordMap, cur: string) => ({ ...acc, [cur]: 'o' as LevelKey }), {})
   Object.assign(knowns, addedWords)
   await syncUpKnowns(words, knowns, Date.now())
-  deleteContextWords(words)
+  await deleteContextWords(words)
   updateBadge(knowns)
-  sendMessageToAllTabs(Messages.set_all_known, { words })
+  await sendMessageToAllTabs(Messages.set_all_known, { words })
   triggerSyncJob()
 })
 
@@ -191,12 +197,12 @@ onMessage(Messages.add_context, async ({ data }) => {
   const wordContexts = (contexts[word] ?? []) as WordContext[]
   if (!wordContexts.find(c => c.text === context.text)) {
     const newContexts = { ...contexts, [word]: [...wordContexts, context] }
-    chrome.storage.local.set({
+    await chrome.storage.local.set({
       [StorageKey.context]: newContexts,
       [StorageKey.context_update_timestamp]: Date.now()
     })
   }
-  sendMessageToAllTabs(Messages.add_context, { word, context })
+  await sendMessageToAllTabs(Messages.add_context, { word, context })
   triggerSyncJob()
 })
 
@@ -209,11 +215,11 @@ onMessage(Messages.edit_context, async ({ data }) => {
   if (index > -1) {
     wordContexts.splice(index, 1, context)
     const { [word]: w, ...rest } = contexts
-    chrome.storage.local.set({
+    await chrome.storage.local.set({
       [StorageKey.context]: wordContexts.length > 0 ? { ...rest, [word]: wordContexts } : rest,
       [StorageKey.context_update_timestamp]: Date.now()
     })
-    sendMessageToAllTabs(Messages.edit_context, { word, context, oldText })
+    await sendMessageToAllTabs(Messages.edit_context, { word, context, oldText })
     triggerSyncJob()
   }
 })
@@ -227,11 +233,11 @@ onMessage(Messages.delete_context, async ({ data }) => {
   if (index > -1) {
     wordContexts.splice(index, 1)
     const { [word]: w, ...rest } = contexts
-    chrome.storage.local.set({
+    await chrome.storage.local.set({
       [StorageKey.context]: wordContexts.length > 0 ? { ...rest, [word]: wordContexts } : rest,
       [StorageKey.context_update_timestamp]: Date.now()
     })
-    sendMessageToAllTabs(Messages.delete_context, { word, context })
+    await sendMessageToAllTabs(Messages.delete_context, { word, context })
     triggerSyncJob()
   }
 })

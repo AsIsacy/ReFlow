@@ -69,12 +69,34 @@ export async function setSetting<T extends keyof SettingType>(key: T, value: Set
   syncSettingsDebounce()
 }
 
+export function sanitizeSettingsForSync(input?: Partial<SettingType>): SettingType {
+  const clone: Record<string, any> = JSON.parse(JSON.stringify(input ?? DEFAULT_SETTINGS))
+  const filled = fillUpNewDefaultSettingFiled(clone, JSON.parse(JSON.stringify(DEFAULT_SETTINGS))) as SettingType
+  delete (filled as any).githubToken
+  delete (filled as any).githubGistId
+  if (filled.openai) {
+    filled.openai = { ...filled.openai, apiKey: '' }
+  }
+  return filled
+}
+
+export async function migrateLegacyOpenAIApiKey(rawSettings?: Record<string, any>): Promise<string> {
+  const legacyKey = rawSettings?.openai?.apiKey?.trim()
+  if (!legacyKey) return ''
+  const existing = await getOpenAIApiKey()
+  if (!existing) {
+    await setOpenAIApiKey(legacyKey)
+  }
+  return existing || legacyKey
+}
+
 export async function syncSettings(updateTime?: number) {
   try {
+    const sanitized = sanitizeSettingsForSync(settings())
     const oldSettings = await getSyncValue(StorageKey.settings)
-    if (isSettingsEqual(settings(), oldSettings)) return
+    if (isSettingsEqual(sanitized, oldSettings)) return
     await chrome.storage.sync.set({
-      [StorageKey.settings]: settings(),
+      [StorageKey.settings]: sanitized,
       [StorageKey.settings_update_timestamp]: updateTime ?? Date.now()
     })
   } catch (e) {
@@ -84,7 +106,9 @@ export async function syncSettings(updateTime?: number) {
 
 export async function resotreSettings(values: SettingType) {
   values = values ?? DEFAULT_SETTINGS
-  setSettings(values)
+  await migrateLegacyOpenAIApiKey(values as Record<string, any>)
+  const sanitized = sanitizeSettingsForSync(values)
+  setSettings(sanitized)
   await syncSettings()
 }
 
@@ -94,14 +118,16 @@ export async function mergeSetting(
   syncedSettingTime: number = 0,
   gdriveSettingTime: number = 0
 ) {
-  let mergedSettings: SettingType = { ...DEFAULT_SETTINGS }
+  let mergedSettings: SettingType = JSON.parse(JSON.stringify(DEFAULT_SETTINGS))
   const updateTime = Date.now()
   const settingsList =
     gdriveSettingTime > syncedSettingTime ? [syncedSettings, gdriveSettings] : [gdriveSettings, syncedSettings]
 
-  settingsList.forEach(_settings => {
-    Object.assign(mergedSettings, fillUpNewDefaultSettingFiled(_settings, DEFAULT_SETTINGS))
-  })
+  for (const _settings of settingsList) {
+    await migrateLegacyOpenAIApiKey(_settings as Record<string, any>)
+    Object.assign(mergedSettings, sanitizeSettingsForSync(_settings))
+  }
+  mergedSettings = sanitizeSettingsForSync(mergedSettings)
   setSettings(mergedSettings)
   await syncSettings(updateTime)
   return [mergedSettings, updateTime] as const
@@ -146,15 +172,22 @@ export async function getSelectedDicts(dict: WordInfoMap) {
 }
 
 export function initSettings() {
-  getSyncValue(StorageKey.settings).then(syncedSettings => {
-    syncedSettings = fillUpNewDefaultSettingFiled(syncedSettings ?? DEFAULT_SETTINGS, DEFAULT_SETTINGS)
-    setSettings(syncedSettings)
+  if (typeof chrome === 'undefined' || !chrome.storage?.sync) return
+
+  getSyncValue(StorageKey.settings).then(async syncedSettings => {
+    const rawSettings = syncedSettings ?? DEFAULT_SETTINGS
+    const migratedKey = await migrateLegacyOpenAIApiKey(rawSettings)
+    const sanitized = sanitizeSettingsForSync(rawSettings)
+    setSettings(sanitized)
+    if (migratedKey && syncedSettings?.openai?.apiKey) {
+      await syncSettings()
+    }
   })
 
   const listener = (changes: { [key: string]: chrome.storage.StorageChange }, namespace: string) => {
     if (namespace === 'sync' && changes[StorageKey.settings]) {
       const { oldValue, newValue } = changes[StorageKey.settings]
-      setSettings(newValue)
+      setSettings(sanitizeSettingsForSync(newValue))
 
       // update context script after settings changed
       if (typeof window !== 'undefined' && location?.protocol != 'chrome-extension:') {
@@ -177,6 +210,20 @@ export function initSettings() {
 }
 
 initSettings()
+
+export async function getOpenAIApiKey(): Promise<string> {
+  const result = await chrome.storage.local.get(StorageKey.openai_api_key)
+  return result[StorageKey.openai_api_key] || ''
+}
+
+export async function setOpenAIApiKey(apiKey: string): Promise<void> {
+  const trimmed = apiKey.trim()
+  if (trimmed) {
+    await chrome.storage.local.set({ [StorageKey.openai_api_key]: trimmed })
+  } else {
+    await chrome.storage.local.remove(StorageKey.openai_api_key)
+  }
+}
 
 export async function getGithubToken(): Promise<string> {
   const result = await chrome.storage.sync.get(StorageKey.github_token)

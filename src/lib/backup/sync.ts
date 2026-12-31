@@ -1,6 +1,6 @@
 import { StorageKey, WordMap, ContextMap } from '../../constant'
-import { mergeKnowns, mergeContexts, cleanupContexts, getAllKnownSync, getLocalValue, getSyncValue } from '../storage'
-import { SettingType, mergeSetting, settings, getGithubToken, getGithubGistId } from '../settings'
+import { mergeKnowns, mergeContexts, cleanupContexts, getAllKnownSync, getLocalValue } from '../storage'
+import { SettingType, mergeSetting, sanitizeSettingsForSync, getGithubToken, getGithubGistId } from '../settings'
 import * as GDrive from './drive'
 import { getGistData, updateGist } from './github'
 
@@ -21,14 +21,11 @@ export async function getBackupData(): Promise<BackupData> {
     StorageKey.settings_update_timestamp
   ])
   const knowns = await getAllKnownSync()
-  const settings = syncs[StorageKey.settings] || {}
-  // Sanitize settings to remove sensitive data if it exists from old versions
-  delete (settings as any).githubToken
-  delete (settings as any).githubGistId
+  const sanitizedSettings = sanitizeSettingsForSync(syncs[StorageKey.settings])
 
   return {
     [StorageKey.known]: knowns,
-    [StorageKey.settings]: settings,
+    [StorageKey.settings]: sanitizedSettings,
     [StorageKey.context]: cleanupContexts(locals[StorageKey.context] || {}, knowns),
     [StorageKey.knwon_update_timestamp]: syncs[StorageKey.knwon_update_timestamp] ?? 0,
     [StorageKey.settings_update_timestamp]: syncs[StorageKey.settings_update_timestamp] ?? 0,
@@ -128,7 +125,7 @@ const SYNC_ALARM_NAME = 'SYNC_WITH_GDRIVE'
 const GIST_SYNC_ALARM_NAME = 'SYNC_WITH_GIST'
 
 export async function triggerGoogleDriveSyncJob() {
-  if (!(await getLocalValue(StorageKey.latest_sync_time)) || !(await getSyncValue(StorageKey.latest_sync_time))) return
+  if (!(await getLocalValue(StorageKey.latest_sync_time))) return
   chrome.alarms.clear(SYNC_ALARM_NAME)
   chrome.alarms.create(SYNC_ALARM_NAME, {
     delayInMinutes: 1
@@ -148,15 +145,17 @@ export async function triggerSyncJob() {
   triggerGithubGistSyncJob()
 }
 
-chrome.alarms?.onAlarm?.addListener(async ({ name }) => {
-  if (name === SYNC_ALARM_NAME) {
-    syncWithDrive(false)
-  }
-  if (name === GIST_SYNC_ALARM_NAME) {
-    const token = await getGithubToken()
-    const gistId = await getGithubGistId()
-    if (token && gistId) {
-      syncWithGist(token, gistId)
+if (typeof chrome !== 'undefined' && chrome.alarms?.onAlarm) {
+  chrome.alarms.onAlarm.addListener(async ({ name }) => {
+    if (name === SYNC_ALARM_NAME) {
+      syncWithDrive(false)
     }
-  }
-})
+    if (name === GIST_SYNC_ALARM_NAME) {
+      const token = await getGithubToken()
+      const gistId = await getGithubGistId()
+      if (token && gistId) {
+        syncWithGist(token, gistId)
+      }
+    }
+  })
+}
