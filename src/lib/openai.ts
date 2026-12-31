@@ -1,8 +1,15 @@
 import { safeEmphasizeWordInText } from './index'
-import { DEFAULT_SETTINGS, getOpenAIApiKey, settings } from './settings'
+import {
+  DEFAULT_OPENAI_API_PROXY,
+  DEFAULT_SETTINGS,
+  getOpenAIApiKey,
+  getOpenAIApiProxy,
+  isValidOpenAIApiProxy,
+  settings
+} from './settings'
 
 async function getHeaders() {
-  const apiKey = (await getOpenAIApiKey()) || settings().openai.apiKey
+  const apiKey = await getOpenAIApiKey()
   if (!apiKey) {
     throw new Error('Missing OpenAI API key. Please set your API key in the extension settings.')
   }
@@ -21,7 +28,10 @@ export async function explainWord(word: string, context: string, model: string) 
 
   try {
     const headers = await getHeaders()
-    const url = settings().openai.apiProxy || DEFAULT_SETTINGS.openai.apiProxy
+    const url = (await getOpenAIApiProxy()) || DEFAULT_OPENAI_API_PROXY
+    if (!isValidOpenAIApiProxy(url)) {
+      throw new Error('Invalid OpenAI API proxy URL. Only HTTPS or localhost endpoints are allowed.')
+    }
     const res = await fetch(url, {
       method: 'POST',
       headers,

@@ -1,13 +1,45 @@
-import { createSignal, Show } from 'solid-js'
+import { createSignal, onCleanup, onMount, Show } from 'solid-js'
+import { StorageKey } from '../constant'
 import { settings, setSetting } from '../lib'
-import { getOpenAIApiKey, setOpenAIApiKey } from '../lib/settings'
+import {
+  DEFAULT_OPENAI_API_PROXY,
+  getOpenAIApiKey,
+  getOpenAIApiProxy,
+  isValidOpenAIApiProxy,
+  setOpenAIApiKey,
+  setOpenAIApiProxy
+} from '../lib/settings'
 
 export const OpenAISetting = () => {
   const [apiKey, setApiKey] = createSignal('')
   const [showApiKey, setShowApiKey] = createSignal(false)
+  const [apiProxy, setApiProxy] = createSignal(DEFAULT_OPENAI_API_PROXY)
+  const [savedApiProxy, setSavedApiProxy] = createSignal(DEFAULT_OPENAI_API_PROXY)
+  const [proxyError, setProxyError] = createSignal('')
 
-  getOpenAIApiKey().then(key => {
-    if (key) setApiKey(key)
+  onMount(() => {
+    getOpenAIApiKey().then(key => {
+      setApiKey(key)
+    })
+    getOpenAIApiProxy().then(proxy => {
+      setApiProxy(proxy)
+      setSavedApiProxy(proxy)
+    })
+
+    const onStorageChange = (changes: { [key: string]: chrome.storage.StorageChange }, namespace: string) => {
+      if (namespace !== 'local') return
+      if (changes[StorageKey.openai_api_key]) {
+        setApiKey(changes[StorageKey.openai_api_key].newValue || '')
+      }
+      if (changes[StorageKey.openai_api_proxy]) {
+        const nextProxy = changes[StorageKey.openai_api_proxy].newValue || DEFAULT_OPENAI_API_PROXY
+        setApiProxy(nextProxy)
+        setSavedApiProxy(nextProxy)
+        setProxyError('')
+      }
+    }
+    chrome.storage.onChanged.addListener(onStorageChange)
+    onCleanup(() => chrome.storage.onChanged.removeListener(onStorageChange))
   })
 
   const onApiKeyChange = (e: Event) => {
@@ -16,10 +48,22 @@ export const OpenAISetting = () => {
     setOpenAIApiKey(target.value)
   }
 
-  const onApiProxyChange = (e: Event) => {
+  const onApiProxyInput = (e: Event) => {
     const target = e.target as HTMLInputElement
-    const openai = settings().openai
-    setSetting('openai', { ...openai, apiProxy: target.value })
+    setApiProxy(target.value)
+    setProxyError('')
+  }
+
+  const onSaveApiProxy = async () => {
+    const candidate = apiProxy().trim() || DEFAULT_OPENAI_API_PROXY
+    if (!isValidOpenAIApiProxy(candidate)) {
+      setProxyError('Proxy URL must use https:// (or http://localhost / http://127.0.0.1).')
+      return
+    }
+    await setOpenAIApiProxy(candidate)
+    setApiProxy(candidate)
+    setSavedApiProxy(candidate)
+    setProxyError('')
   }
 
   const onPromptChange = (e: Event) => {
@@ -92,12 +136,29 @@ export const OpenAISetting = () => {
             value={settings().openai.prompt}
             oninput={onPromptChange}
           />
-          <textarea
-            placeholder="custom openai api proxy"
-            class="textarea textarea-bordered textarea-lg w-full h-24 max-w-xs text-xs leading-5"
-            value={settings().openai.apiProxy}
-            oninput={onApiProxyChange}
-          />
+          <div class="w-full max-w-xs flex flex-col gap-1">
+            <div class="join w-full">
+              <input
+                type="url"
+                placeholder="custom openai api proxy"
+                class="input input-bordered input-sm join-item w-full text-xs"
+                classList={{ 'input-error': !!proxyError() }}
+                value={apiProxy()}
+                oninput={onApiProxyInput}
+              />
+              <button
+                type="button"
+                class="btn btn-sm join-item text-xs"
+                disabled={apiProxy().trim() === savedApiProxy()}
+                onclick={onSaveApiProxy}
+              >
+                Save
+              </button>
+            </div>
+            <Show when={proxyError()}>
+              <span class="text-error text-xs text-left">{proxyError()}</span>
+            </Show>
+          </div>
         </div>
       </section>
     </Show>

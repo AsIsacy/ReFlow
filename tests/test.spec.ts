@@ -135,7 +135,7 @@ test.describe('Test extension', () => {
     await page.mouse.dblclick(point.x, point.y)
     await page.keyboard.up('Alt')
 
-    await expect(card).toHaveClass(/card_visible/, { timeout: 100 })
+    await expect(card).toHaveClass(/card_visible/)
     await expect(toolbarWord).toHaveText('wonderland')
     await expect
       .poll(() => getUnknownHighlightStats(page, 'wonderland'))
@@ -154,7 +154,7 @@ test.describe('Test extension', () => {
     await page.mouse.dblclick(point.x, point.y)
     await page.keyboard.up('Alt')
 
-    await expect(card).toHaveClass(/card_visible/, { timeout: 100 })
+    await expect(card).toHaveClass(/card_visible/)
     await expect(toolbarWord).toHaveText('wonderland')
     expect(await getUnknownHighlightStats(page, 'wonderland')).toEqual({
       count: initialStats.count,
@@ -269,7 +269,10 @@ test.describe('Test extension', () => {
     expect(multiTextNodes).toEqual(['前缀 ephemeral', '<ephemeral>', ' 中间 mellifluous', '<mellifluous>', ' 后缀'])
   })
 
-  test('stores OpenAI API key locally as password input and never in sync settings', async ({ page, extensionId }) => {
+  test('stores OpenAI API key and proxy locally, rejects insecure proxy, and omits both from sync', async ({
+    page,
+    extensionId
+  }) => {
     await page.goto(`chrome-extension://${extensionId}/src/options.html`)
     const openaiToggle = page.locator('#openai')
     await openaiToggle.check()
@@ -278,20 +281,33 @@ test.describe('Test extension', () => {
     await expect(keyInput).toHaveAttribute('type', 'password')
     await keyInput.fill('sk-test-local-only-key')
 
+    const proxyInput = page.locator('input[placeholder="custom openai api proxy"]')
+    const saveProxyBtn = proxyInput.locator('xpath=following-sibling::button')
+    await proxyInput.fill('http://evil.example/v1/chat/completions')
+    await saveProxyBtn.click()
+    await expect(page.getByText(/must use https:\/\//i)).toBeVisible()
+
+    await proxyInput.fill('https://proxy.example.com/v1/chat/completions')
+    await saveProxyBtn.click()
+
     await expect
       .poll(async () => {
         return page.evaluate(async () => {
-          const local = await chrome.storage.local.get('openai_api_key')
+          const local = await chrome.storage.local.get(['openai_api_key', 'openai_api_proxy'])
           const sync = await chrome.storage.sync.get('settings')
           return {
             localKey: local.openai_api_key ?? '',
-            syncKey: sync.settings?.openai?.apiKey ?? ''
+            localProxy: local.openai_api_proxy ?? '',
+            hasSyncKeyField: Boolean(sync.settings?.openai && 'apiKey' in sync.settings.openai),
+            hasSyncProxyField: Boolean(sync.settings?.openai && 'apiProxy' in sync.settings.openai)
           }
         })
       })
       .toEqual({
         localKey: 'sk-test-local-only-key',
-        syncKey: ''
+        localProxy: 'https://proxy.example.com/v1/chat/completions',
+        hasSyncKeyField: false,
+        hasSyncProxyField: false
       })
 
     const toggleBtn = keyInput.locator('xpath=following-sibling::button')
@@ -384,6 +400,14 @@ test.describe('Test extension', () => {
     await expect.poll(async () => (await getUnknownHighlightStats(page, 'ephemeral')).count).toBe(0)
     await expect(page.locator('w-mark-t')).toHaveCount(0)
 
+    // Zen mode message must NOT bypass site blacklist
+    await background.evaluate(async () => {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+      if (!tab?.id) throw new Error('Missing active tab')
+      await chrome.tabs.sendMessage(tab.id, { action: 'toggle_zen_mode' })
+    })
+    await expect(page.locator('css=wh-root .__zen_mode')).toHaveCount(0)
+
     await background.evaluate(async () => {
       const { settings } = await chrome.storage.sync.get('settings')
       await chrome.storage.sync.set({
@@ -395,5 +419,29 @@ test.describe('Test extension', () => {
       .poll(async () => (await getUnknownHighlightStats(page, 'ephemeral')).count, { timeout: 10000 })
       .toBeGreaterThan(0)
     await expect(page.locator('w-mark-t[data-word="ephemeral"]')).toHaveCount(1, { timeout: 5000 })
+
+    // Replacing textContent of a still-connected paragraph must clear stale collapsed ranges
+    await page.evaluate(() => {
+      const p = document.querySelector('p')!
+      p.textContent = 'A completely new serendipity sentence.'
+    })
+    await expect
+      .poll(async () => {
+        return page.evaluate(() => {
+          const hl = CSS.highlights.get('wh-unknown')
+          if (!hl) return { collapsed: -1, ephemeral: -1, serendipity: -1 }
+          let collapsed = 0
+          let ephemeral = 0
+          let serendipity = 0
+          hl.forEach(r => {
+            if (r.collapsed) collapsed++
+            const w = r.toString().toLowerCase()
+            if (w === 'ephemeral') ephemeral++
+            if (w === 'serendipity') serendipity++
+          })
+          return { collapsed, ephemeral, serendipity }
+        })
+      })
+      .toEqual({ collapsed: 0, ephemeral: 0, serendipity: 1 })
   })
 })

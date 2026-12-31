@@ -78,8 +78,18 @@ export class HaiCiDict implements Adapter {
   }
 
   getWordByHref(href: string) {
-    const word = href.replace(this.host, '').replace(`/search?q=`, '').replace('/', '').split('_')[0]
-    return decodeURIComponent(word).toLowerCase()
+    try {
+      const url = new URL(href, this.host)
+      if (url.origin !== this.host) return ''
+      const queryWord = url.searchParams.get('q')
+      if (queryWord) {
+        return queryWord.trim().toLowerCase()
+      }
+      const pathWord = url.pathname.replace(/^\/+/, '').split('/')[0]?.split('_')[0] ?? ''
+      return decodeURIComponent(pathWord).trim().toLowerCase()
+    } catch {
+      return ''
+    }
   }
 
   cspViolationHandler(e: SecurityPolicyViolationEvent, root: HTMLElement) {

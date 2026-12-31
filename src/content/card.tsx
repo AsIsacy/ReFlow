@@ -6,6 +6,7 @@ import { classes, Messages, StorageKey, WordContext } from '../constant'
 import {
   init as highlightInit,
   disableHighlight,
+  isHighlightEnabled,
   unknownHL,
   contextHL,
   getRangeWord,
@@ -44,6 +45,8 @@ let timerShowRef: number
 let timerHideRef: number
 let inDirecting = false
 let rangeRect: DOMRect
+let siteEnabled = false
+let siteToggleGeneration = 0
 
 const [curWord, setCurWord] = createSignal('')
 const [dictHistory, setDictHistory] = createSignal<string[]>([])
@@ -72,14 +75,20 @@ export const WhCard = customElement('wh-card', () => {
   }
 
   const syncSiteEnabledState = async (blacklist: string[]) => {
+    const gen = ++siteToggleGeneration
     if (isSiteBlacklisted(blacklist)) {
+      siteEnabled = false
+      clearTimerShowRef()
+      clearTimerHideRef()
       disableHighlight()
       unbindEvents()
       hidePopupDelay(0)
       setZenMode(false)
       return
     }
-    await highlightInit()
+    siteEnabled = true
+    const ready = await highlightInit()
+    if (!ready || gen !== siteToggleGeneration || !siteEnabled) return
     bindEvents()
   }
 
@@ -94,7 +103,7 @@ export const WhCard = customElement('wh-card', () => {
   }
 
   const onRuntimeMessage = (msg: any) => {
-    if (msg?.action === 'toggle_zen_mode') {
+    if (msg?.action === 'toggle_zen_mode' && window.top === window.self && siteEnabled && isHighlightEnabled()) {
       toggleZenMode()
     }
   }
@@ -140,8 +149,14 @@ export const WhCard = customElement('wh-card', () => {
 
     if (node.tagName === 'A' && node.dataset.href) {
       e.stopImmediatePropagation()
-      const word = getDictAdapter().getWordByHref(node.dataset.href)
-      if (word === curWord()) return false
+      e.preventDefault()
+      let word = ''
+      try {
+        word = getDictAdapter().getWordByHref(node.dataset.href)
+      } catch {
+        word = ''
+      }
+      if (!word || word === curWord()) return false
 
       inDirecting = true
       setCurWord(word)
@@ -232,38 +247,43 @@ export const WhCard = customElement('wh-card', () => {
         let handled = false
         if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
           const selector = getDictAdapter().sectionSelector
-          if (!selector) return
-          const sections = container.querySelectorAll(selector) as NodeListOf<HTMLElement>
-          const rootMargin = 30
-          const firstInViewportIndex = Array.from(sections).findIndex(s => {
-            return s.offsetTop > container.scrollTop
-          })
-          if (e.key === 'ArrowUp') {
-            if (firstInViewportIndex > 0) {
-              container.scrollTop = sections[firstInViewportIndex - 1].offsetTop - rootMargin
+          if (selector) {
+            const sections = container.querySelectorAll(selector) as NodeListOf<HTMLElement>
+            if (sections.length > 0) {
+              const rootMargin = 30
+              const firstInViewportIndex = Array.from(sections).findIndex(s => {
+                return s.offsetTop > container.scrollTop
+              })
+              if (e.key === 'ArrowUp') {
+                if (firstInViewportIndex > 0) {
+                  container.scrollTop = sections[firstInViewportIndex - 1].offsetTop - rootMargin
+                }
+              }
+              if (e.key === 'ArrowDown') {
+                if (firstInViewportIndex < sections.length - 1) {
+                  container.scrollTop = sections[firstInViewportIndex + 1].offsetTop - rootMargin
+                }
+              }
+              handled = true
             }
           }
-          if (e.key === 'ArrowDown') {
-            if (firstInViewportIndex < sections.length - 1) {
-              container.scrollTop = sections[firstInViewportIndex + 1].offsetTop - rootMargin
-            }
-          }
-          handled = true
         }
-        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Tab') {
+        const totalTabs = tabCount() + (wordContexts().length > 0 ? 1 : 0)
+        if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Tab') && totalTabs > 1) {
+          const maxIndex = wordContexts().length > 0 ? tabCount() : tabCount() - 1
           if (e.key === 'ArrowLeft') {
-            setTabIndex(tabIndex() > 0 ? tabIndex() - 1 : tabCount())
+            setTabIndex(tabIndex() > 0 ? tabIndex() - 1 : maxIndex)
           }
           if (e.key === 'ArrowRight' || e.key === 'Tab') {
-            setTabIndex(tabIndex() < tabCount() ? tabIndex() + 1 : 0)
+            setTabIndex(tabIndex() < maxIndex ? tabIndex() + 1 : 0)
           }
           handled = true
         }
-        if (e.key === 'a') {
+        if (e.key === 'a' && isWordKnownAble(curWord())) {
           onKnown(e)
           handled = true
         }
-        if (e.key === 's') {
+        if (e.key === 's' && !zenMode() && !inWordContexts() && dictHistory().length <= 1) {
           onAddContext(e)
           handled = true
         }
@@ -610,20 +630,36 @@ const runAutoPronounce = () => {
 
 function hidePopupDelay(ms: number) {
   clearTimerHideRef()
-  timerHideRef = window.setTimeout(() => {
+  const hideNow = () => {
     const cardNode = getCardNode()
     if (!cardNode) return
     cardNode.classList.remove('card_visible')
     cardNode.inert = true
     setDictHistory([])
-  }, ms)
+  }
+  if (ms <= 0) {
+    hideNow()
+    return
+  }
+  timerHideRef = window.setTimeout(hideNow, ms)
+}
+
+function clearTimerShowRef() {
+  if (timerShowRef) {
+    clearTimeout(timerShowRef)
+    timerShowRef = 0
+  }
 }
 
 function clearTimerHideRef() {
-  timerHideRef && clearTimeout(timerHideRef)
+  if (timerHideRef) {
+    clearTimeout(timerHideRef)
+    timerHideRef = 0
+  }
 }
 
 function toggleZenMode() {
+  if (!zenMode() && (!siteEnabled || !isHighlightEnabled())) return
   if (!zenMode()) {
     const words = [...unknownHL.values(), ...contextHL.values()].map(range => getRangeWord(range))
     batch(() => {
@@ -638,12 +674,14 @@ function toggleZenMode() {
 window.__toggleZenMode = toggleZenMode
 
 function showPopup(wordChanged = false) {
+  if (!siteEnabled || !isHighlightEnabled()) return false
   const wasVisible = isCardVisible()
   if (wasVisible && !wordChanged) return false
   const dictTabs = () => settings()['dictTabs']
   const availableDicts = () => settings().dictOrder.filter(key => dictTabs()[key as AdapterKey]) as AdapterKey[]
   const tabCount = () => availableDicts().length
   const cardNode = getCardNode()
+  if (!cardNode) return false
   if (wordContexts().length > 0) {
     setTabIndex(tabCount())
     // use chrome.tts to pronounce the word in context
@@ -660,6 +698,7 @@ function showPopup(wordChanged = false) {
 }
 
 function openWordCard(word: string, range: Range, immediate = false) {
+  if (!siteEnabled || !isHighlightEnabled()) return
   const wordChanged = word !== curWord()
   rangeRect = range.getBoundingClientRect()
   adjustCardPosition(rangeRect)
@@ -671,7 +710,7 @@ function openWordCard(word: string, range: Range, immediate = false) {
   })
 
   clearTimerHideRef()
-  timerShowRef && clearTimeout(timerShowRef)
+  clearTimerShowRef()
   if (immediate) {
     showPopup(wordChanged)
   } else {

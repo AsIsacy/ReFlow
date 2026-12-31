@@ -15,6 +15,8 @@ const DEFAULT_DICTS = {
 export type DictName = keyof typeof DEFAULT_DICTS
 export type MouseKey = 'NONE' | 'ctrlKey' | 'altKey' | 'shiftKey' | 'metaKey'
 
+export const DEFAULT_OPENAI_API_PROXY = 'https://api.openai.com/v1/chat/completions'
+
 export const MarkStyles = [
   'none',
   'background',
@@ -43,8 +45,6 @@ export const DEFAULT_SETTINGS = {
   autoPauseYoutubeVideo: false,
   levels: ['p', 'm', 'h', '4', '6', 'g', 'o'] as LevelKey[],
   openai: {
-    apiKey: '',
-    apiProxy: 'https://api.openai.com/v1/chat/completions',
     model: 'gpt-3.5-turbo',
     prompt: 'explain the word ${word} in the sentence "${context}" with grade 2 English words',
     customModel: ''
@@ -53,10 +53,28 @@ export const DEFAULT_SETTINGS = {
 
 export type SettingType = typeof DEFAULT_SETTINGS
 
+export function isValidOpenAIApiProxy(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed) return false
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol === 'https:') return true
+    if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+      return true
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
 const isSettingsEqual = (newSettings: SettingType, oldSettings: SettingType) =>
   JSON.stringify(newSettings) === JSON.stringify(oldSettings)
 
-export const [settings, setSettings] = createSignal({ ...DEFAULT_SETTINGS }, { equals: isSettingsEqual })
+export const [settings, setSettings] = createSignal(
+  JSON.parse(JSON.stringify(DEFAULT_SETTINGS)) as SettingType,
+  { equals: isSettingsEqual }
+)
 
 // MAX_WRITE_OPERATIONS_PER_MINUTE: 120
 const syncSettingsDebounce = debounce(() => {
@@ -69,25 +87,98 @@ export async function setSetting<T extends keyof SettingType>(key: T, value: Set
   syncSettingsDebounce()
 }
 
-export function sanitizeSettingsForSync(input?: Partial<SettingType>): SettingType {
-  const clone: Record<string, any> = JSON.parse(JSON.stringify(input ?? DEFAULT_SETTINGS))
-  const filled = fillUpNewDefaultSettingFiled(clone, JSON.parse(JSON.stringify(DEFAULT_SETTINGS))) as SettingType
-  delete (filled as any).githubToken
-  delete (filled as any).githubGistId
-  if (filled.openai) {
-    filled.openai = { ...filled.openai, apiKey: '' }
+export function sanitizeSettingsForSync(input?: Record<string, any>): SettingType {
+  const clone: Record<string, any> =
+    input && typeof input === 'object' && !Array.isArray(input) ? JSON.parse(JSON.stringify(input)) : {}
+  const filled = fillUpNewDefaultSettingFiled(clone, JSON.parse(JSON.stringify(DEFAULT_SETTINGS))) as Record<
+    string,
+    any
+  >
+  delete filled.githubToken
+  delete filled.githubGistId
+  if (filled.openai && typeof filled.openai === 'object') {
+    delete filled.openai.apiKey
+    delete filled.openai.apiProxy
   }
-  return filled
+  return filled as SettingType
 }
 
-export async function migrateLegacyOpenAIApiKey(rawSettings?: Record<string, any>): Promise<string> {
-  const legacyKey = rawSettings?.openai?.apiKey?.trim()
-  if (!legacyKey) return ''
-  const existing = await getOpenAIApiKey()
-  if (!existing) {
-    await setOpenAIApiKey(legacyKey)
+let legacyMigrationChain: Promise<void> = Promise.resolve()
+
+/**
+ * Serialized migration executed exclusively by the background service worker.
+ * Migrates legacy credentials embedded inside chrome.storage.sync.settings into
+ * their dedicated storage keys before scrubbing them from sync.settings.
+ */
+export function migrateLegacyCredentialsFromSync(): Promise<void> {
+  if (typeof chrome === 'undefined' || !chrome.storage?.sync || !chrome.storage?.local) {
+    return Promise.resolve()
   }
-  return existing || legacyKey
+
+  legacyMigrationChain = legacyMigrationChain
+    .catch(() => {})
+    .then(async () => {
+      const rawSettings = (await getSyncValue(StorageKey.settings)) as Record<string, any> | undefined
+      if (!rawSettings || typeof rawSettings !== 'object') return
+
+      const legacyApiKey = typeof rawSettings.openai?.apiKey === 'string' ? rawSettings.openai.apiKey.trim() : ''
+      const legacyApiProxy =
+        typeof rawSettings.openai?.apiProxy === 'string' ? rawSettings.openai.apiProxy.trim() : ''
+      const legacyGithubToken =
+        typeof rawSettings.githubToken === 'string' ? rawSettings.githubToken.trim() : ''
+      const legacyGithubGistId =
+        typeof rawSettings.githubGistId === 'string' ? rawSettings.githubGistId.trim() : ''
+
+      const hasLegacyFields =
+        'githubToken' in rawSettings ||
+        'githubGistId' in rawSettings ||
+        (rawSettings.openai && ('apiKey' in rawSettings.openai || 'apiProxy' in rawSettings.openai))
+
+      if (!hasLegacyFields) return
+
+      if (legacyApiKey) {
+        const existingLocalKey = await getOpenAIApiKey()
+        if (!existingLocalKey) {
+          await setOpenAIApiKey(legacyApiKey)
+          const verified = await getOpenAIApiKey()
+          if (verified !== legacyApiKey) {
+            throw new Error('Failed to verify local OpenAI API key persistence before scrubbing sync settings')
+          }
+        }
+      }
+
+      if (legacyApiProxy && isValidOpenAIApiProxy(legacyApiProxy)) {
+        const existingLocalProxy = await getStoredOpenAIApiProxy()
+        if (!existingLocalProxy) {
+          await setOpenAIApiProxy(legacyApiProxy)
+        }
+      }
+
+      if (legacyGithubToken) {
+        const existingToken = await getGithubToken()
+        if (!existingToken) {
+          await setGithubToken(legacyGithubToken)
+        }
+      }
+
+      if (legacyGithubGistId) {
+        const existingGistId = await getGithubGistId()
+        if (!existingGistId) {
+          await setGithubGistId(legacyGithubGistId)
+        }
+      }
+
+      // Re-read the latest sync settings to avoid clobbering concurrent preference edits
+      const latestRaw = (await getSyncValue(StorageKey.settings)) as Record<string, any> | undefined
+      if (!latestRaw || typeof latestRaw !== 'object') return
+
+      const cleaned = sanitizeSettingsForSync(latestRaw)
+      await chrome.storage.sync.set({
+        [StorageKey.settings]: cleaned
+      })
+    })
+
+  return legacyMigrationChain
 }
 
 export async function syncSettings(updateTime?: number) {
@@ -104,17 +195,22 @@ export async function syncSettings(updateTime?: number) {
   }
 }
 
-export async function resotreSettings(values: SettingType) {
+export async function resotreSettings(values: Record<string, any>) {
   values = values ?? DEFAULT_SETTINGS
-  await migrateLegacyOpenAIApiKey(values as Record<string, any>)
+  // Migrate legacy embedded API key only when no local key is already configured.
+  // Never silently accept an untrusted apiProxy from a backup file.
+  const legacyKey = typeof values?.openai?.apiKey === 'string' ? values.openai.apiKey.trim() : ''
+  if (legacyKey && !(await getOpenAIApiKey())) {
+    await setOpenAIApiKey(legacyKey)
+  }
   const sanitized = sanitizeSettingsForSync(values)
   setSettings(sanitized)
   await syncSettings()
 }
 
 export async function mergeSetting(
-  syncedSettings: SettingType,
-  gdriveSettings: SettingType,
+  syncedSettings: Record<string, any>,
+  gdriveSettings: Record<string, any>,
   syncedSettingTime: number = 0,
   gdriveSettingTime: number = 0
 ) {
@@ -124,7 +220,6 @@ export async function mergeSetting(
     gdriveSettingTime > syncedSettingTime ? [syncedSettings, gdriveSettings] : [gdriveSettings, syncedSettings]
 
   for (const _settings of settingsList) {
-    await migrateLegacyOpenAIApiKey(_settings as Record<string, any>)
     Object.assign(mergedSettings, sanitizeSettingsForSync(_settings))
   }
   mergedSettings = sanitizeSettingsForSync(mergedSettings)
@@ -136,23 +231,27 @@ export async function mergeSetting(
 // fill up new setting field deeply
 function fillUpNewDefaultSettingFiled(target: Record<string, any>, source: Record<string, any>) {
   for (const key in source) {
-    if (!target.hasOwnProperty(key)) {
+    if (!Object.prototype.hasOwnProperty.call(target, key) || target[key] === undefined || target[key] === null) {
       target[key] = source[key]
     } else {
       if (typeof source[key] === 'object' && !Array.isArray(source[key])) {
-        fillUpNewDefaultSettingFiled(target[key], source[key])
+        if (typeof target[key] !== 'object' || Array.isArray(target[key])) {
+          target[key] = source[key]
+        } else {
+          fillUpNewDefaultSettingFiled(target[key], source[key])
+        }
       }
       if (Array.isArray(source[key]) && key === 'dictOrder') {
-        source[key].forEach((sk: string) => {
-          if (!target[key].includes(sk)) {
-            target[key].push(sk)
-          }
-        })
-        target[key].forEach((tk: string) => {
-          if (!source[key].includes(tk)) {
-            target[key].splice(target[key].indexOf(tk), 1)
-          }
-        })
+        if (!Array.isArray(target[key])) {
+          target[key] = [...source[key]]
+        } else {
+          source[key].forEach((sk: string) => {
+            if (!target[key].includes(sk)) {
+              target[key].push(sk)
+            }
+          })
+          target[key] = target[key].filter((tk: string) => source[key].includes(tk))
+        }
       }
     }
   }
@@ -174,14 +273,8 @@ export async function getSelectedDicts(dict: WordInfoMap) {
 export function initSettings() {
   if (typeof chrome === 'undefined' || !chrome.storage?.sync) return
 
-  getSyncValue(StorageKey.settings).then(async syncedSettings => {
-    const rawSettings = syncedSettings ?? DEFAULT_SETTINGS
-    const migratedKey = await migrateLegacyOpenAIApiKey(rawSettings)
-    const sanitized = sanitizeSettingsForSync(rawSettings)
-    setSettings(sanitized)
-    if (migratedKey && syncedSettings?.openai?.apiKey) {
-      await syncSettings()
-    }
+  getSyncValue(StorageKey.settings).then(syncedSettings => {
+    setSettings(sanitizeSettingsForSync(syncedSettings))
   })
 
   const listener = (changes: { [key: string]: chrome.storage.StorageChange }, namespace: string) => {
@@ -223,6 +316,31 @@ export async function setOpenAIApiKey(apiKey: string): Promise<void> {
   } else {
     await chrome.storage.local.remove(StorageKey.openai_api_key)
   }
+}
+
+async function getStoredOpenAIApiProxy(): Promise<string> {
+  const result = await chrome.storage.local.get(StorageKey.openai_api_proxy)
+  return result[StorageKey.openai_api_proxy] || ''
+}
+
+export async function getOpenAIApiProxy(): Promise<string> {
+  const stored = await getStoredOpenAIApiProxy()
+  if (stored && isValidOpenAIApiProxy(stored)) {
+    return stored
+  }
+  return DEFAULT_OPENAI_API_PROXY
+}
+
+export async function setOpenAIApiProxy(proxy: string): Promise<void> {
+  const trimmed = proxy.trim()
+  if (!trimmed || trimmed === DEFAULT_OPENAI_API_PROXY) {
+    await chrome.storage.local.remove(StorageKey.openai_api_proxy)
+    return
+  }
+  if (!isValidOpenAIApiProxy(trimmed)) {
+    throw new Error('OpenAI API proxy must use HTTPS (or http://localhost / http://127.0.0.1).')
+  }
+  await chrome.storage.local.set({ [StorageKey.openai_api_proxy]: trimmed })
 }
 
 export async function getGithubToken(): Promise<string> {

@@ -5,8 +5,16 @@ import { settings, setSetting, executeScript, getLocalValue, isMatchURLPattern }
 import manifest from '../../manifest.json'
 import { StorageKey } from '../constant'
 
-const onFastModeToggle = () => {
-  executeScript(() => window.__toggleZenMode())
+const onFastModeToggle = async () => {
+  const tabs = await chrome.tabs.query({ active: true, currentWindow: true })
+  const tabId = tabs[0]?.id
+  if (!tabId) return
+  try {
+    await chrome.tabs.sendMessage(tabId, { action: 'toggle_zen_mode' }, { frameId: 0 })
+  } catch {
+    // Fallback for pages where runtime messaging is not reachable
+    executeScript(() => window.__toggleZenMode?.())
+  }
 }
 
 const onPdfViewer = () => {

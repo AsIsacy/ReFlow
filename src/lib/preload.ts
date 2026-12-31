@@ -53,4 +53,8 @@ const preload = (dictAdapter: Adapter) => {
   }
 }
 
-export { preload, preloadQueue, setPreloadQueue }
+const resetPreloadQueue = () => {
+  _setPreloadQueue(new Set<string>())
+}
+
+export { preload, preloadQueue, setPreloadQueue, resetPreloadQueue }

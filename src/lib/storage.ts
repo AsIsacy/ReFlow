@@ -1,4 +1,12 @@
-import { StorageKey, WordMap, WordInfoMap, ContextMap } from '../constant'
+import {
+  StorageKey,
+  WordMap,
+  WordInfoMap,
+  ContextMap,
+  WordContext,
+  WordMutationLog,
+  ContextTombstoneMap
+} from '../constant'
 
 const TOTAL_INDEX = 60000
 const BUCKET_SIZE = 400
@@ -29,17 +37,18 @@ function words2IndexBitmaps(words: string[], dict?: WordInfoMap) {
       const bucket = Math.floor(index / BUCKET_SIZE)
       const itemIndex = index % BUCKET_SIZE
       const bitmapKey = `${BUCKET_PREFIX}${bucket}`
-      let bitmap = bitmapMap[bitmapKey] ?? '0'.repeat(BUCKET_SIZE)
+      const bitmap = bitmapMap[bitmapKey] ?? '0'.repeat(BUCKET_SIZE)
       bitmapMap[bitmapKey] = bitmap.substring(0, itemIndex) + '1' + bitmap.substring(itemIndex + 1)
     }
   }
   return bitmapMap
 }
 
-function getIndexedWords(dict: WordInfoMap) {
-  const indexedWords = []
+function getIndexedWords(dict?: WordInfoMap) {
+  const indexedWords: string[] = []
+  if (!dict) return indexedWords
   for (const word in dict) {
-    const index = dict[word].i
+    const index = dict[word]?.i
     if (index !== undefined) {
       indexedWords[index] = word
     }
@@ -47,11 +56,26 @@ function getIndexedWords(dict: WordInfoMap) {
   return indexedWords
 }
 
+export function getContextStableId(context: WordContext): string {
+  if (context.id && typeof context.id === 'string') return context.id
+  return `legacy:${context.word}:${context.timestamp}:${context.text}`
+}
+
+export function ensureContextId(context: WordContext): WordContext {
+  if (context.id) return context
+  const generated =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `ctx_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+  return { ...context, id: generated, updatedAt: context.updatedAt ?? context.timestamp }
+}
+
 export async function getAllKnownSync(loadedDict?: WordInfoMap) {
   if (!(await getSyncValue(DATA_MIGRATED))) {
     return await _getLegacyAllKnowns()
   } else {
-    const dict = loadedDict ?? ((await getLocalValue(StorageKey.dict)) as WordInfoMap)
+    const dict = loadedDict ?? ((await getLocalValue(StorageKey.dict)) as WordInfoMap | undefined)
+    if (!dict || Object.keys(dict).length === 0) return {}
     const indexedWords = getIndexedWords(dict)
     const record = (await chrome.storage.sync.get(BUCKET_INDICES)) as Record<string, string>
     const words = Object.entries(record)
@@ -84,12 +108,14 @@ function bitmapOr(bitmap1: string, bitmap2: string) {
   return bits.padStart(BUCKET_SIZE, '0')
 }
 
-export async function syncUpKnowns(words: string[], knownsInMemory: WordMap, updateTime: number = Date.now()) {
-  await migrateToBitmap()
+async function writeBitmapsToSync(
+  words: string[],
+  knownsInMemory: WordMap,
+  dict: WordInfoMap,
+  updateTime: number
+): Promise<boolean> {
   const toSyncKnowns = {} as Record<BucketIndex, string>
-  const dict = (await getLocalValue(StorageKey.dict)) as WordInfoMap
   const bitmaps = words2IndexBitmaps(words, dict)
-
   const localKnownsGroupByKeys = words2IndexBitmaps(Object.keys(knownsInMemory), dict)
 
   for (const bucket in bitmaps) {
@@ -104,54 +130,88 @@ export async function syncUpKnowns(words: string[], knownsInMemory: WordMap, upd
   }
 
   if (Object.keys(toSyncKnowns).length > 0) {
-    try {
-      await chrome.storage.sync.set(toSyncKnowns)
-      await chrome.storage.sync.set({
-        [StorageKey.knwon_update_timestamp]: updateTime
-      })
-    } catch (e) {
-      console.error(e)
-    }
+    await chrome.storage.sync.set(toSyncKnowns)
+    await chrome.storage.sync.set({
+      [StorageKey.knwon_update_timestamp]: updateTime
+    })
+    return true
   }
+  return false
+}
+
+export async function syncUpKnowns(words: string[], knownsInMemory: WordMap, updateTime: number = Date.now()) {
+  const dict = (await getLocalValue(StorageKey.dict)) as WordInfoMap | undefined
+  if (!dict || Object.keys(dict).length === 0) {
+    throw new Error('Dictionary is not ready yet; aborting known words sync.')
+  }
+  await migrateToBitmap(dict)
+  await writeBitmapsToSync(words, knownsInMemory, dict, updateTime)
+}
+
+export async function recordKnownMutations(
+  words: string[],
+  state: 'known' | 'unknown',
+  timestamp: number = Date.now()
+): Promise<WordMutationLog> {
+  const existing = ((await getLocalValue(StorageKey.known_mutations)) as WordMutationLog | undefined) ?? {}
+  const updated: WordMutationLog = { ...existing }
+  for (const word of words) {
+    if (!word) continue
+    updated[word] = { state, timestamp }
+  }
+  await chrome.storage.local.set({ [StorageKey.known_mutations]: updated })
+  return updated
 }
 
 export function mergeKnownMaps(
   localKnowns: WordMap,
   remoteKnowns: WordMap | undefined,
-  localUpdateTime: number = 0,
-  remoteUpdateTime: number = 0,
+  localMutations: WordMutationLog = {},
+  remoteMutations: WordMutationLog = {},
   dict?: WordInfoMap
-): WordMap {
-  if (!remoteKnowns) return { ...localKnowns }
+): { known: WordMap; mutations: WordMutationLog } {
+  const normalizeWord = (word: string) => (dict ? dict[word]?.o : word)
 
-  const mergedKnowns: WordMap = {}
-  const lengthDiff = Math.abs(Object.keys(remoteKnowns).length - Object.keys(localKnowns).length)
-
-  if (lengthDiff < 10) {
-    if (remoteUpdateTime > localUpdateTime) {
-      Object.assign(mergedKnowns, remoteKnowns)
-    } else if (localUpdateTime > remoteUpdateTime) {
-      Object.assign(mergedKnowns, localKnowns)
-    } else {
-      Object.assign(mergedKnowns, localKnowns, remoteKnowns)
-    }
-  } else {
-    const knownsList = [localKnowns, remoteKnowns].sort((a, b) => Object.keys(a).length - Object.keys(b).length)
-    knownsList.forEach(knowns => {
-      Object.assign(mergedKnowns, knowns)
-    })
-  }
-
-  if (!dict) return mergedKnowns
-
-  const mergedOriginKnowns: WordMap = {}
-  for (const word in mergedKnowns) {
-    const origin = dict[word]?.o
-    if (origin) {
-      mergedOriginKnowns[origin] = 'o'
+  // Merge per-word LWW mutation logs (state: 'known' | 'unknown')
+  const mergedMutations: WordMutationLog = {}
+  const applyLog = (log: WordMutationLog) => {
+    for (const [rawWord, entry] of Object.entries(log)) {
+      const word = normalizeWord(rawWord)
+      if (!word || !entry || (entry.state !== 'known' && entry.state !== 'unknown')) continue
+      const ts = typeof entry.timestamp === 'number' ? entry.timestamp : 0
+      const prev = mergedMutations[word]
+      if (!prev || ts > prev.timestamp || (ts === prev.timestamp && entry.state === 'unknown')) {
+        mergedMutations[word] = { state: entry.state, timestamp: ts }
+      }
     }
   }
-  return mergedOriginKnowns
+  applyLog(localMutations)
+  applyLog(remoteMutations)
+
+  // Base set is union of both snapshots so independent additions on either device are never dropped
+  const combined: WordMap = {}
+  const addKnowns = (source?: WordMap) => {
+    if (!source) return
+    for (const rawWord in source) {
+      const word = normalizeWord(rawWord)
+      if (word) {
+        combined[word] = 'o'
+      }
+    }
+  }
+  addKnowns(localKnowns)
+  addKnowns(remoteKnowns)
+
+  // Apply authoritative per-word LWW mutations (so deletions/un-knowns are respected and never resurrected)
+  for (const [word, entry] of Object.entries(mergedMutations)) {
+    if (entry.state === 'unknown') {
+      delete combined[word]
+    } else if (entry.state === 'known') {
+      combined[word] = 'o'
+    }
+  }
+
+  return { known: combined, mutations: mergedMutations }
 }
 
 function areWordMapsEqual(a: WordMap, b: WordMap): boolean {
@@ -161,59 +221,131 @@ function areWordMapsEqual(a: WordMap, b: WordMap): boolean {
   return keysA.every(key => key in b)
 }
 
-export async function mergeKnowns(gDriveKnowns: WordMap, gDriveUpdateTime: number = 0) {
+export async function mergeKnowns(
+  gDriveKnowns?: WordMap,
+  _gDriveUpdateTime: number = 0,
+  remoteMutations?: WordMutationLog
+) {
   const KnownSynced = await getAllKnownSync()
   const syncUpdateTime = (await getSyncValue(StorageKey.knwon_update_timestamp)) ?? 0
-  const mergedUpdateTime = Date.now()
+  const localMutations = ((await getLocalValue(StorageKey.known_mutations)) as WordMutationLog | undefined) ?? {}
 
-  if (!gDriveKnowns) return [KnownSynced, syncUpdateTime] as const
+  if (!gDriveKnowns && !remoteMutations) {
+    return [KnownSynced, syncUpdateTime, localMutations] as const
+  }
 
   const dict = (await getLocalValue(StorageKey.dict)) as WordInfoMap | undefined
-  const mergedOriginKnowns = mergeKnownMaps(KnownSynced, gDriveKnowns, syncUpdateTime, gDriveUpdateTime, dict)
+  const { known: mergedOriginKnowns, mutations: mergedMutations } = mergeKnownMaps(
+    KnownSynced,
+    gDriveKnowns,
+    localMutations,
+    remoteMutations ?? {},
+    dict
+  )
+
+  await chrome.storage.local.set({ [StorageKey.known_mutations]: mergedMutations })
 
   if (!areWordMapsEqual(mergedOriginKnowns, KnownSynced)) {
+    const mergedUpdateTime = Date.now()
     const affectedWords = Array.from(new Set([...Object.keys(KnownSynced), ...Object.keys(mergedOriginKnowns)]))
     await syncUpKnowns(affectedWords, mergedOriginKnowns, mergedUpdateTime)
+    return [mergedOriginKnowns, mergedUpdateTime, mergedMutations] as const
   }
 
-  return [mergedOriginKnowns, mergedUpdateTime] as const
+  return [mergedOriginKnowns, syncUpdateTime, mergedMutations] as const
 }
 
-export function mergeContextMaps(localContexts: ContextMap, remoteContexts?: ContextMap): ContextMap {
-  if (!remoteContexts) return { ...localContexts }
+export function mergeContextMaps(
+  localContexts: ContextMap,
+  remoteContexts?: ContextMap,
+  localTombstones: ContextTombstoneMap = {},
+  remoteTombstones: ContextTombstoneMap = {}
+): { contexts: ContextMap; tombstones: ContextTombstoneMap } {
+  const mergedTombstones: ContextTombstoneMap = { ...localTombstones }
+  for (const [id, ts] of Object.entries(remoteTombstones)) {
+    if (typeof ts === 'number' && (!mergedTombstones[id] || ts > mergedTombstones[id])) {
+      mergedTombstones[id] = ts
+    }
+  }
 
   const merged: ContextMap = {}
-  const allWords = new Set([...Object.keys(localContexts), ...Object.keys(remoteContexts)])
+  const allWords = new Set([...Object.keys(localContexts), ...Object.keys(remoteContexts ?? {})])
 
   for (const word of allWords) {
-    const byText = new Map<string, (typeof localContexts)[string][number]>()
-    for (const item of localContexts[word] ?? []) {
-      byText.set(item.text, item)
-    }
-    for (const item of remoteContexts[word] ?? []) {
-      const existing = byText.get(item.text)
-      if (!existing || (item.timestamp ?? 0) > (existing.timestamp ?? 0)) {
-        byText.set(item.text, item)
+    const byId = new Map<string, WordContext>()
+
+    const ingest = (list?: WordContext[]) => {
+      if (!Array.isArray(list)) return
+      for (const raw of list) {
+        const id = getContextStableId(raw)
+        const item: WordContext = {
+          ...raw,
+          id,
+          updatedAt: raw.updatedAt ?? raw.timestamp ?? 0
+        }
+        const existing = byId.get(id)
+        if (!existing || (item.updatedAt ?? 0) > (existing.updatedAt ?? 0)) {
+          byId.set(id, item)
+        }
       }
     }
-    if (byText.size > 0) {
-      merged[word] = Array.from(byText.values()).sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0))
+
+    ingest(localContexts[word])
+    ingest(remoteContexts?.[word])
+
+    // Filter out items deleted at or after their last update, and deduplicate legacy items with identical text
+    const dedupByText = new Map<string, WordContext>()
+    for (const [id, item] of byId.entries()) {
+      const deletedAt = mergedTombstones[id]
+      const itemTime = item.updatedAt ?? item.timestamp ?? 0
+      if (deletedAt !== undefined && deletedAt >= itemTime) {
+        continue
+      }
+      const prevSameText = dedupByText.get(item.text)
+      if (!prevSameText || itemTime > (prevSameText.updatedAt ?? prevSameText.timestamp ?? 0)) {
+        dedupByText.set(item.text, item)
+      }
+    }
+
+    if (dedupByText.size > 0) {
+      merged[word] = Array.from(dedupByText.values()).sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0))
     }
   }
 
-  return merged
+  return { contexts: merged, tombstones: mergedTombstones }
 }
 
-export async function mergeContexts(remoteContext?: ContextMap, _remoteUpdateTime: number = 0) {
+export async function mergeContexts(
+  remoteContext?: ContextMap,
+  _remoteUpdateTime: number = 0,
+  remoteTombstones?: ContextTombstoneMap
+) {
+  const localUpdateTime: number = (await getLocalValue(StorageKey.context_update_timestamp)) ?? 0
   const contextLocal: ContextMap = (await getLocalValue(StorageKey.context)) ?? {}
-  const mergedUpdateTime = Date.now()
-  const mergedContexts = mergeContextMaps(contextLocal, remoteContext)
+  const localTombstones: ContextTombstoneMap = (await getLocalValue(StorageKey.context_tombstones)) ?? {}
 
-  await chrome.storage.local.set({
-    [StorageKey.context]: mergedContexts,
-    [StorageKey.context_update_timestamp]: mergedUpdateTime
-  })
-  return [mergedContexts, mergedUpdateTime] as const
+  const { contexts: mergedContexts, tombstones: mergedTombstones } = mergeContextMaps(
+    contextLocal,
+    remoteContext,
+    localTombstones,
+    remoteTombstones ?? {}
+  )
+
+  const changed =
+    JSON.stringify(mergedContexts) !== JSON.stringify(contextLocal) ||
+    JSON.stringify(mergedTombstones) !== JSON.stringify(localTombstones)
+
+  const nextUpdateTime = changed ? Date.now() : localUpdateTime
+
+  if (changed) {
+    await chrome.storage.local.set({
+      [StorageKey.context]: mergedContexts,
+      [StorageKey.context_tombstones]: mergedTombstones,
+      [StorageKey.context_update_timestamp]: nextUpdateTime
+    })
+  }
+
+  return [mergedContexts, nextUpdateTime, mergedTombstones] as const
 }
 
 // clean up unused context words
@@ -244,17 +376,55 @@ const _LEGACY_STORAGE_KEY_INDICES =
 
 type LegacySyncIndexKey = (typeof _LEGACY_STORAGE_KEY_INDICES)[number]
 const DATA_MIGRATED = 'migrated_to_bitmap'
-let migrating = false
+let migratingPromise: Promise<void> | null = null
 
-async function migrateToBitmap() {
-  if (migrating) return
-  if (!(await getSyncValue(DATA_MIGRATED))) {
-    migrating = true
-    const wordMap = await _getLegacyAllKnowns()
-    await syncUpKnowns(Object.keys(wordMap), wordMap)
+export async function migrateToBitmap(loadedDict?: WordInfoMap): Promise<void> {
+  if (await getSyncValue(DATA_MIGRATED)) return
+  if (migratingPromise) {
+    return migratingPromise
+  }
+
+  migratingPromise = (async () => {
+    const dict = loadedDict ?? ((await getLocalValue(StorageKey.dict)) as WordInfoMap | undefined)
+    if (!dict || Object.keys(dict).length === 0) {
+      throw new Error('Cannot migrate legacy known words before dictionary is loaded.')
+    }
+
+    const legacyWordMap = await _getLegacyAllKnowns()
+    const normalizedMap: WordMap = {}
+    for (const rawWord of Object.keys(legacyWordMap)) {
+      const origin = dict[rawWord]?.o
+      if (origin && dict[origin]?.i !== undefined) {
+        normalizedMap[origin] = 'o'
+      }
+    }
+
+    const normalizedWords = Object.keys(normalizedMap)
+    if (normalizedWords.length > 0) {
+      await writeBitmapsToSync(normalizedWords, normalizedMap, dict, Date.now())
+      // Verify migrated bitmaps can be read back before removing legacy keys
+      const record = (await chrome.storage.sync.get(BUCKET_INDICES)) as Record<string, string>
+      const indexedWords = getIndexedWords(dict)
+      const persisted = new Set(
+        Object.entries(record).flatMap(([bucket, bitmap]) =>
+          indexBitmap2Words(Number(bucket.replace(BUCKET_PREFIX, '')), bitmap, indexedWords)
+        )
+      )
+      for (const word of normalizedWords) {
+        if (!persisted.has(word)) {
+          throw new Error(`Bitmap migration verification failed for word "${word}".`)
+        }
+      }
+    }
+
     await chrome.storage.sync.remove(_LEGACY_STORAGE_KEY_INDICES)
     await chrome.storage.sync.set({ [DATA_MIGRATED]: true })
-    migrating = false
+  })()
+
+  try {
+    await migratingPromise
+  } finally {
+    migratingPromise = null
   }
 }
 
@@ -267,6 +437,6 @@ async function _getLegacyAllKnowns() {
     .map(valueAsArray)
     .flat()
     .filter(w => !!w)
-    .map(word => [word, 0])
+    .map(word => [word, 'o'])
   return Object.fromEntries(wordEntries) as WordMap
 }

@@ -1,8 +1,15 @@
-import { Messages, WordMap, WordInfoMap, WordContext, StorageKey, LevelKey } from '../constant'
+import { Messages, WordMap, WordInfoMap, WordContext, StorageKey, LevelKey, ContextTombstoneMap } from '../constant'
 import { explainWord } from '../lib/openai'
-import { syncUpKnowns, getLocalValue, getAllKnownSync } from '../lib/storage'
-import { settings } from '../lib/settings'
-import { syncWithDrive, triggerSyncJob } from '../lib/backup/sync'
+import {
+  syncUpKnowns,
+  getLocalValue,
+  getAllKnownSync,
+  recordKnownMutations,
+  ensureContextId,
+  getContextStableId
+} from '../lib/storage'
+import { settings, migrateLegacyCredentialsFromSync } from '../lib/settings'
+import { isGoogleDriveSyncEnabled, syncWithDrive, triggerSyncJob } from '../lib/backup/sync'
 import { onMessage } from 'webext-bridge/background'
 import { ProtocolMap } from 'webext-bridge'
 
@@ -156,18 +163,22 @@ async function markWordAsUnknown(rawWord: string | undefined): Promise<void> {
 
   const originFormWord = dict[word]?.o ?? word
   knowns = knowns ?? (await getAllKnownSync())
+  const now = Date.now()
   delete knowns[originFormWord]
-  await syncUpKnowns([originFormWord], knowns, Date.now())
+  await syncUpKnowns([originFormWord], knowns, now)
+  await recordKnownMutations([originFormWord], 'unknown', now)
   updateBadge(knowns)
-  sendMessageToAllTabs(Messages.set_unknown, { word: originFormWord })
+  await sendMessageToAllTabs(Messages.set_unknown, { word: originFormWord })
   triggerSyncJob()
 }
 
 onMessage(Messages.set_known, async ({ data }) => {
   knowns = knowns ?? (await getAllKnownSync())
   const { word } = data
+  const now = Date.now()
   knowns[word] = 'o'
-  await syncUpKnowns([word], knowns, Date.now())
+  await syncUpKnowns([word], knowns, now)
+  await recordKnownMutations([word], 'known', now)
   await deleteContextWords([word])
   updateBadge(knowns)
   await sendMessageToAllTabs(Messages.set_known, { word })
@@ -177,9 +188,11 @@ onMessage(Messages.set_known, async ({ data }) => {
 onMessage(Messages.set_all_known, async ({ data }) => {
   knowns = knowns ?? (await getAllKnownSync())
   const { words } = data
+  const now = Date.now()
   const addedWords = words.reduce((acc: WordMap, cur: string) => ({ ...acc, [cur]: 'o' as LevelKey }), {})
   Object.assign(knowns, addedWords)
-  await syncUpKnowns(words, knowns, Date.now())
+  await syncUpKnowns(words, knowns, now)
+  await recordKnownMutations(words, 'known', now)
   await deleteContextWords(words)
   updateBadge(knowns)
   await sendMessageToAllTabs(Messages.set_all_known, { words })
@@ -191,7 +204,8 @@ onMessage(Messages.set_unknown, async ({ data }) => {
 })
 
 onMessage(Messages.add_context, async ({ data }) => {
-  const { word, context } = data
+  const { word, context: rawContext } = data
+  const context = ensureContextId(rawContext)
   const contexts = (await getLocalValue(StorageKey.context)) ?? {}
   // record context in normal tense word key
   const wordContexts = (contexts[word] ?? []) as WordContext[]
@@ -211,15 +225,23 @@ onMessage(Messages.edit_context, async ({ data }) => {
   const contexts = (await getLocalValue(StorageKey.context)) ?? {}
   // edit context in normal tense word key
   const wordContexts = (contexts[word] ?? []) as WordContext[]
-  const index = wordContexts.findIndex(c => c.text === oldText)
+  const index = wordContexts.findIndex(c => (context.id && c.id === context.id) || c.text === oldText)
   if (index > -1) {
-    wordContexts.splice(index, 1, context)
+    const now = Date.now()
+    const existing = wordContexts[index]
+    const updatedContext: WordContext = {
+      ...existing,
+      ...context,
+      id: getContextStableId(existing),
+      updatedAt: now
+    }
+    wordContexts.splice(index, 1, updatedContext)
     const { [word]: w, ...rest } = contexts
     await chrome.storage.local.set({
       [StorageKey.context]: wordContexts.length > 0 ? { ...rest, [word]: wordContexts } : rest,
-      [StorageKey.context_update_timestamp]: Date.now()
+      [StorageKey.context_update_timestamp]: now
     })
-    await sendMessageToAllTabs(Messages.edit_context, { word, context, oldText })
+    await sendMessageToAllTabs(Messages.edit_context, { word, context: updatedContext, oldText })
     triggerSyncJob()
   }
 })
@@ -229,15 +251,22 @@ onMessage(Messages.delete_context, async ({ data }) => {
   const contexts = (await getLocalValue(StorageKey.context)) ?? {}
   // delete context in normal tense word key
   const wordContexts = (contexts[word] ?? []) as WordContext[]
-  const index = wordContexts.findIndex(c => c.text === context.text)
+  const index = wordContexts.findIndex(c => (context.id && c.id === context.id) || c.text === context.text)
   if (index > -1) {
-    wordContexts.splice(index, 1)
+    const now = Date.now()
+    const [removed] = wordContexts.splice(index, 1)
+    const tombstones = ((await getLocalValue(StorageKey.context_tombstones)) as ContextTombstoneMap | undefined) ?? {}
+    const updatedTombstones: ContextTombstoneMap = {
+      ...tombstones,
+      [getContextStableId(removed)]: now
+    }
     const { [word]: w, ...rest } = contexts
     await chrome.storage.local.set({
       [StorageKey.context]: wordContexts.length > 0 ? { ...rest, [word]: wordContexts } : rest,
-      [StorageKey.context_update_timestamp]: Date.now()
+      [StorageKey.context_tombstones]: updatedTombstones,
+      [StorageKey.context_update_timestamp]: now
     })
-    await sendMessageToAllTabs(Messages.delete_context, { word, context })
+    await sendMessageToAllTabs(Messages.delete_context, { word, context: removed })
     triggerSyncJob()
   }
 })
@@ -279,9 +308,15 @@ onMessage(Messages.ai_explain, async ({ data }) => {
 
 async function deleteContextWords(words: string[]) {
   const contexts = (await getLocalValue(StorageKey.context)) ?? {}
+  const tombstones = ((await getLocalValue(StorageKey.context_tombstones)) as ContextTombstoneMap | undefined) ?? {}
+  const now = Date.now()
   let isChanged = false
   words.forEach(word => {
-    if (contexts.hasOwnProperty(word)) {
+    if (Object.prototype.hasOwnProperty.call(contexts, word)) {
+      const removedList = (contexts[word] ?? []) as WordContext[]
+      for (const item of removedList) {
+        tombstones[getContextStableId(item)] = now
+      }
       delete contexts[word]
       isChanged = true
     }
@@ -289,7 +324,8 @@ async function deleteContextWords(words: string[]) {
   if (isChanged) {
     await chrome.storage.local.set({
       [StorageKey.context]: contexts,
-      [StorageKey.context_update_timestamp]: Date.now()
+      [StorageKey.context_tombstones]: tombstones,
+      [StorageKey.context_update_timestamp]: now
     })
   }
 }
@@ -345,6 +381,16 @@ chrome.storage.onChanged.addListener(async (changes, namespace) => {
   }
   if (namespace === 'sync' && changes[StorageKey.settings]) {
     const { oldValue, newValue } = changes[StorageKey.settings]
+    if (
+      newValue?.openai?.apiKey ||
+      newValue?.openai?.apiProxy ||
+      newValue?.githubToken ||
+      newValue?.githubGistId
+    ) {
+      migrateLegacyCredentialsFromSync().catch(e => {
+        console.error('[settings] legacy credential migration failed:', e)
+      })
+    }
     if (oldValue?.showBadgeCount !== newValue?.showBadgeCount) {
       knowns = knowns ?? (await getAllKnownSync())
       updateBadge(knowns)
@@ -352,9 +398,17 @@ chrome.storage.onChanged.addListener(async (changes, namespace) => {
   }
 })
 
+// Run serialized credential migration once when the service worker wakes
+migrateLegacyCredentialsFromSync().catch(e => {
+  console.error('[settings] startup legacy credential migration failed:', e)
+})
+
 //avoid reactivate service worker invoke syncWithDrive multiple times
 chrome.runtime.onStartup.addListener(async () => {
   chrome.storage.local.set({ [Messages.app_available]: true })
+  await migrateLegacyCredentialsFromSync().catch(e => {
+    console.error('[settings] onStartup legacy credential migration failed:', e)
+  })
   knowns = await getAllKnownSync()
 
   updateBadge(knowns)
@@ -363,7 +417,11 @@ chrome.runtime.onStartup.addListener(async () => {
   if (syncFailedMessage) {
     setFailedBadge(syncFailedMessage)
   }
-  syncWithDrive(false)
+  if (await isGoogleDriveSyncEnabled()) {
+    syncWithDrive(false).catch(e => {
+      console.error('[sync] Google Drive startup sync failed:', e)
+    })
+  }
 })
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {

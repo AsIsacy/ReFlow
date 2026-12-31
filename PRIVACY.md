@@ -11,7 +11,7 @@ The extension stores the following data locally using Chrome storage APIs (`chro
 - Words that you mark as known or unfamiliar.
 - Example sentences, page titles, and page URLs for contexts that you choose to save.
 - Extension settings, including vocabulary levels, excluded sites, and dictionary tab preferences.
-- Optional credentials that you manually enter, such as a GitHub personal access token, a Gist ID, or an OpenAI API key (your OpenAI API key is stored only in `chrome.storage.local` and is excluded from sync and backup exports).
+- Optional credentials that you manually enter, such as a GitHub personal access token, a Gist ID, an OpenAI API key, or a custom OpenAI API proxy URL (your OpenAI API key and custom proxy endpoint are stored only in `chrome.storage.local` and are excluded from sync and backup exports).
 - Bundled offline dictionary indexes parsed inside the browser.
 
 This data stays in your browser profile unless you turn on a backup integration.

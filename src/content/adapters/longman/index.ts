@@ -76,8 +76,20 @@ export class LongManDict implements Adapter {
   }
 
   getWordByHref(href: string) {
-    const word = href.replace(this.host, '').replace('/dictionary/', '').replace(`/search/direct/?q=`, '')
-    return word.toLowerCase()
+    try {
+      const url = new URL(href, this.host)
+      if (url.origin !== this.host) return ''
+      if (url.searchParams.has('q')) {
+        return (url.searchParams.get('q') ?? '').trim().toLowerCase()
+      }
+      if (url.pathname.startsWith('/dictionary/')) {
+        const raw = url.pathname.replace('/dictionary/', '').split('/')[0] ?? ''
+        return decodeURIComponent(raw).trim().toLowerCase()
+      }
+      return ''
+    } catch {
+      return ''
+    }
   }
 
   cspViolationHandler(e: SecurityPolicyViolationEvent, root: HTMLElement) {
