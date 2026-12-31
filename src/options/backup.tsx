@@ -1,16 +1,16 @@
 import { createSignal, onCleanup, onMount, Show } from 'solid-js'
 import { sendMessage } from 'webext-bridge/options'
 import { Messages, StorageKey } from '../constant'
-import { downloadAsJsonFile, resotreSettings } from '../lib'
+import { downloadAsJsonFile } from '../lib'
 import {
   getGithubToken as getGithubTokenFromStorage,
   setGithubToken as setGithubTokenToStorage,
   getGithubGistId as getGithubGistIdFromStorage,
   setGithubGistId as setGithubGistIdToStorage
 } from '../lib/settings'
-import { syncUpKnowns, getLocalValue, getSyncValue, sanitizeContextsForExport, sanitizeTombstones } from '../lib/storage'
+import { getLocalValue, getSyncValue } from '../lib/storage'
 import { Note } from './note'
-import { getBackupData, validateBackupData } from '../lib/backup/sync'
+import { getBackupData } from '../lib/backup/sync'
 import { formatTime } from '../lib/utils'
 import { isMobile, isValidAuthToken } from '../lib/backup/drive'
 
@@ -161,25 +161,10 @@ export const Backup = () => {
 
   const restoreData = async (data: string) => {
     if (typeof data !== 'string') throw new Error('Invalid backup data')
-    const json = validateBackupData(JSON.parse(data))
-    const updateTime = Date.now()
-
-    const legacyKey =
-      typeof (json[StorageKey.settings] as any)?.openai?.apiKey === 'string'
-        ? (json[StorageKey.settings] as any).openai.apiKey.trim()
-        : ''
-    if (legacyKey) {
-      await sendMessage(Messages.set_openai_credentials, { apiKey: legacyKey, onlyIfEmpty: true }, 'background')
+    const res = await sendMessage(Messages.restore_backup, { rawJson: data }, 'background')
+    if (!res.ok) {
+      throw new Error(res.error)
     }
-
-    await resotreSettings(json[StorageKey.settings])
-    await syncUpKnowns(Object.keys(json[StorageKey.known] ?? {}), json[StorageKey.known], updateTime)
-    await chrome.storage.local.set({
-      [StorageKey.context]: sanitizeContextsForExport(json[StorageKey.context] ?? {}),
-      [StorageKey.context_update_timestamp]: updateTime,
-      [StorageKey.known_mutations]: json[StorageKey.known_mutations] ?? {},
-      [StorageKey.context_tombstones]: sanitizeTombstones(json[StorageKey.context_tombstones])
-    })
   }
 
   const onBackup = async () => {

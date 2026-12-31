@@ -7,9 +7,22 @@ import {
   getLocalValue,
   runStorageOperation,
   sanitizeContextsForExport,
-  sanitizeTombstones
+  sanitizeTombstones,
+  syncUpKnowns
 } from '../storage'
-import { SettingType, mergeSetting, sanitizeSettingsForSync, getGithubToken, getGithubGistId } from '../settings'
+import {
+  SettingType,
+  MarkStyles,
+  VALID_DICT_NAMES,
+  VALID_MOUSE_KEYS,
+  isValidHexColor,
+  mergeSetting,
+  sanitizeSettingsForSync,
+  replaceSettingsInBackground,
+  applyOpenAICredentialsUpdate,
+  getGithubToken,
+  getGithubGistId
+} from '../settings'
 import * as GDrive from './drive'
 import { getGistData, updateGist } from './github'
 
@@ -32,6 +45,22 @@ function isPlainObject(value: unknown): value is Record<string, any> {
 
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value)
+}
+
+export function isValidBlacklistPattern(item: unknown): item is string {
+  if (typeof item !== 'string') return false
+  const trimmed = item.trim()
+  if (!trimmed || /[\s/\\?#]/.test(trimmed)) return false
+  if (typeof (globalThis as any).URLPattern === 'function') {
+    try {
+      new (globalThis as any).URLPattern({
+        hostname: `{*.}?${trimmed.replace(/:.*$/, '')}`
+      })
+    } catch {
+      return false
+    }
+  }
+  return true
 }
 
 export function validateBackupData(raw: unknown): BackupData {
@@ -101,38 +130,46 @@ export function validateBackupData(raw: unknown): BackupData {
     }
     if (
       rawSettings.blacklist !== undefined &&
-      (!Array.isArray(rawSettings.blacklist) || !rawSettings.blacklist.every((b: unknown) => typeof b === 'string'))
+      (!Array.isArray(rawSettings.blacklist) || !rawSettings.blacklist.every(isValidBlacklistPattern))
     ) {
-      throw new Error('Backup "settings.blacklist" must be an array of strings.')
+      throw new Error('Backup "settings.blacklist" must be an array of valid hostname patterns.')
     }
     if (rawSettings.colors !== undefined) {
       if (
         !Array.isArray(rawSettings.colors) ||
-        rawSettings.colors.length < 2 ||
-        !rawSettings.colors.every((c: unknown) => typeof c === 'string')
+        rawSettings.colors.length !== 2 ||
+        !rawSettings.colors.every(isValidHexColor)
       ) {
-        throw new Error('Backup "settings.colors" must be an array of color strings.')
+        throw new Error('Backup "settings.colors" must contain two valid HEX colors (#RGB or #RRGGBB).')
       }
     }
     if (
       rawSettings.dictOrder !== undefined &&
-      (!Array.isArray(rawSettings.dictOrder) || !rawSettings.dictOrder.every((d: unknown) => typeof d === 'string'))
+      (!Array.isArray(rawSettings.dictOrder) ||
+        !rawSettings.dictOrder.every((d: unknown) => typeof d === 'string' && VALID_DICT_NAMES.has(d)))
     ) {
-      throw new Error('Backup "settings.dictOrder" must be an array of strings.')
+      throw new Error('Backup "settings.dictOrder" must contain valid dictionary names.')
     }
     if (rawSettings.dictTabs !== undefined) {
       if (
         !isPlainObject(rawSettings.dictTabs) ||
-        !Object.values(rawSettings.dictTabs).every(v => typeof v === 'boolean')
+        !Object.entries(rawSettings.dictTabs).every(([k, v]) => VALID_DICT_NAMES.has(k) && typeof v === 'boolean')
       ) {
-        throw new Error('Backup "settings.dictTabs" must map dict names to booleans.')
+        throw new Error('Backup "settings.dictTabs" must map valid dict names to booleans.')
       }
     }
-    if (rawSettings.markStyle !== undefined && typeof rawSettings.markStyle !== 'string') {
-      throw new Error('Backup "settings.markStyle" must be a string.')
+    if (
+      rawSettings.markStyle !== undefined &&
+      (typeof rawSettings.markStyle !== 'string' || !(MarkStyles as readonly string[]).includes(rawSettings.markStyle))
+    ) {
+      throw new Error('Backup "settings.markStyle" must be a valid mark style.')
     }
-    if (rawSettings.mouseKey !== undefined && typeof rawSettings.mouseKey !== 'string') {
-      throw new Error('Backup "settings.mouseKey" must be a string.')
+    if (
+      rawSettings.mouseKey !== undefined &&
+      (typeof rawSettings.mouseKey !== 'string' ||
+        !(VALID_MOUSE_KEYS as readonly string[]).includes(rawSettings.mouseKey))
+    ) {
+      throw new Error('Backup "settings.mouseKey" must be a valid control key.')
     }
     for (const boolKey of ['showCnTrans', 'autoPronounce', 'showBadgeCount', 'preload', 'autoPauseYoutubeVideo']) {
       if (rawSettings[boolKey] !== undefined && typeof rawSettings[boolKey] !== 'boolean') {
@@ -195,6 +232,75 @@ export function validateBackupData(raw: unknown): BackupData {
   }
 
   return raw as BackupData
+}
+
+/**
+ * Authoritative background manual backup restore (full replacement semantics).
+ * Validates the complete JSON before any write, serializes credential/settings updates
+ * and storage bitmap/context/mutation updates through the single background queues so
+ * snapshots, bitmaps, and mutation logs remain strictly consistent.
+ */
+export async function restoreBackupInBackground(rawJson: string): Promise<WordMap> {
+  if (typeof rawJson !== 'string') {
+    throw new Error('Backup payload must be a JSON string.')
+  }
+  const parsed = JSON.parse(rawJson)
+  const backup = validateBackupData(parsed)
+  const restoreTime = Date.now()
+
+  const legacyKey =
+    typeof (backup[StorageKey.settings] as any)?.openai?.apiKey === 'string'
+      ? (backup[StorageKey.settings] as any).openai.apiKey.trim()
+      : ''
+  if (legacyKey) {
+    await applyOpenAICredentialsUpdate({ apiKey: legacyKey, onlyIfEmpty: true })
+  }
+
+  await replaceSettingsInBackground(backup[StorageKey.settings] ?? {}, restoreTime)
+
+  return runStorageOperation(async () => {
+    const currentKnown = await getAllKnownSync()
+    const targetKnown: WordMap = {}
+    for (const word of Object.keys(backup[StorageKey.known] ?? {})) {
+      targetKnown[word] = 'o'
+    }
+
+    const diffWords = Array.from(new Set([...Object.keys(currentKnown), ...Object.keys(targetKnown)])).filter(
+      w => (w in currentKnown) !== (w in targetKnown)
+    )
+
+    // Build consistent mutation log matching the restored snapshot (preserving historical entries where consistent)
+    const nextMutations: WordMutationLog = {}
+    const importedMutations = backup[StorageKey.known_mutations] ?? {}
+    for (const [word, entry] of Object.entries(importedMutations)) {
+      const shouldBeKnown = word in targetKnown
+      if ((shouldBeKnown && entry.state === 'known') || (!shouldBeKnown && entry.state === 'unknown')) {
+        nextMutations[word] = { state: entry.state, timestamp: entry.timestamp }
+      }
+    }
+    for (const word of diffWords) {
+      const state: 'known' | 'unknown' = word in targetKnown ? 'known' : 'unknown'
+      if (!nextMutations[word] || nextMutations[word].state !== state) {
+        nextMutations[word] = { state, timestamp: restoreTime }
+      }
+    }
+
+    if (diffWords.length > 0) {
+      await syncUpKnowns(diffWords, targetKnown, restoreTime, { isProjection: true })
+    }
+
+    const cleanContexts = sanitizeContextsForExport(cleanupContexts(backup[StorageKey.context] ?? {}, targetKnown))
+    const cleanTombstones = sanitizeTombstones(backup[StorageKey.context_tombstones])
+
+    await chrome.storage.local.set({
+      [StorageKey.context]: cleanContexts,
+      [StorageKey.context_tombstones]: cleanTombstones,
+      [StorageKey.known_mutations]: nextMutations,
+      [StorageKey.context_update_timestamp]: restoreTime
+    })
+
+    return targetKnown
+  })
 }
 
 export async function getBackupData(): Promise<BackupData> {

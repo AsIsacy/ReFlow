@@ -11,10 +11,23 @@ import {
   runStorageOperation,
   reconcileSyncKnownChanges,
   sanitizeTombstones,
-  BUCKET_PREFIX
+  BUCKET_PREFIX,
+  UNINDEXED_SHARD_PREFIX
 } from '../lib/storage'
-import { settings, migrateLegacyCredentialsFromSync, applyOpenAICredentialsUpdate } from '../lib/settings'
-import { isGoogleDriveSyncEnabled, syncWithDrive, syncWithGist, triggerSyncJob } from '../lib/backup/sync'
+import {
+  settings,
+  migrateLegacyCredentialsFromSync,
+  applyOpenAICredentialsUpdate,
+  applySettingsPatchInBackground,
+  getOpenAICredentialsState
+} from '../lib/settings'
+import {
+  isGoogleDriveSyncEnabled,
+  restoreBackupInBackground,
+  syncWithDrive,
+  syncWithGist,
+  triggerSyncJob
+} from '../lib/backup/sync'
 import { onMessage } from 'webext-bridge/background'
 import { ProtocolMap } from 'webext-bridge'
 
@@ -243,11 +256,19 @@ onMessage(Messages.edit_context, async ({ data }) => {
     if (index > -1) {
       const now = Date.now()
       const existing = wordContexts[index]
+      const primaryId = getContextStableId(existing)
+      const mergedAliases = Array.from(new Set([...getAllContextIds(existing), ...getAllContextIds(context)])).filter(
+        id => id !== primaryId
+      )
       updatedContext = {
         ...existing,
         ...context,
-        id: getContextStableId(existing),
+        id: primaryId,
+        ...(mergedAliases.length > 0 ? { aliases: mergedAliases } : {}),
         updatedAt: now
+      }
+      if (mergedAliases.length === 0) {
+        delete updatedContext.aliases
       }
       wordContexts.splice(index, 1, updatedContext)
       const { [word]: w, ...rest } = contexts
@@ -298,7 +319,47 @@ onMessage(Messages.delete_context, async ({ data }) => {
 })
 
 onMessage(Messages.set_openai_credentials, async ({ data }) => {
-  return await applyOpenAICredentialsUpdate(data)
+  try {
+    const state = await applyOpenAICredentialsUpdate(data)
+    return { ok: true as const, state }
+  } catch (e: any) {
+    const state = await getOpenAICredentialsState()
+    return { ok: false as const, error: String(e?.message || 'Failed to update credentials'), state }
+  }
+})
+
+onMessage(Messages.update_settings, async ({ data }) => {
+  const updated = await applySettingsPatchInBackground(data.patch, data.updateTime)
+  triggerSyncJob()
+  return updated
+})
+
+onMessage(Messages.restore_backup, async ({ data }) => {
+  try {
+    const restoredKnowns = await restoreBackupInBackground(data.rawJson)
+    knowns = restoredKnowns
+    updateBadge(knowns)
+    triggerSyncJob()
+    return { ok: true as const }
+  } catch (e: any) {
+    return { ok: false as const, error: String(e?.message || 'Invalid backup file') }
+  }
+})
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.__reflow_bg_op === Messages.update_settings && message.patch) {
+    applySettingsPatchInBackground(message.patch, message.updateTime)
+      .then(updated => {
+        triggerSyncJob()
+        sendResponse({ ok: true, settings: updated })
+      })
+      .catch(e => {
+        console.error('[settings] background patch failed:', e)
+        sendResponse({ ok: false, error: String(e?.message || 'Failed to update settings') })
+      })
+    return true
+  }
+  return false
 })
 
 onMessage(Messages.sync_drive, async ({ data }) => {
@@ -431,7 +492,7 @@ chrome.storage.onChanged.addListener(async (changes, namespace) => {
     namespace === 'sync' &&
     (changes[StorageKey.knwon_update_timestamp] ||
       changes[StorageKey.unindexed_known] ||
-      Object.keys(changes).some(k => k.startsWith(BUCKET_PREFIX)))
+      Object.keys(changes).some(k => k.startsWith(BUCKET_PREFIX) || k.startsWith(UNINDEXED_SHARD_PREFIX)))
   ) {
     await runStorageOperation(async () => {
       dict = dict ?? (await getLocalValue(StorageKey.dict))

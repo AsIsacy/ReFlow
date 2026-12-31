@@ -83,6 +83,8 @@ export enum Messages {
   'fetch_html' = 'fetch_html',
   'ai_explain' = 'ai_explain',
   'set_openai_credentials' = 'set_openai_credentials',
+  'update_settings' = 'update_settings',
+  'restore_backup' = 'restore_backup',
   'sync_drive' = 'sync_drive',
   'sync_gist' = 'sync_gist'
 }

@@ -62,24 +62,29 @@ export const OpenAISetting = () => {
       setProxyError('Proxy URL must use https:// (or http://localhost / http://127.0.0.1).')
       return
     }
-    const nextState = await sendMessage(Messages.set_openai_credentials, { apiProxy: candidate }, 'background')
-    setApiProxy(nextState.apiProxy)
-    setSavedApiProxy(nextState.apiProxy)
-    setPendingProxy(nextState.pendingProxy)
-    setProxyError('')
+    const res = await sendMessage(Messages.set_openai_credentials, { apiProxy: candidate }, 'background')
+    setApiProxy(res.state.apiProxy)
+    setSavedApiProxy(res.state.apiProxy)
+    setPendingProxy(res.state.pendingProxy)
+    setProxyError(res.ok ? '' : res.error)
   }
 
   const onApprovePendingProxy = async () => {
-    const nextState = await sendMessage(Messages.set_openai_credentials, { approvePendingProxy: true }, 'background')
-    setApiProxy(nextState.apiProxy)
-    setSavedApiProxy(nextState.apiProxy)
-    setPendingProxy(nextState.pendingProxy)
-    setProxyError('')
+    const expected = pendingProxy()
+    if (!expected) return
+    const res = await sendMessage(Messages.set_openai_credentials, { approvePendingProxy: expected }, 'background')
+    setApiProxy(res.state.apiProxy)
+    setSavedApiProxy(res.state.apiProxy)
+    setPendingProxy(res.state.pendingProxy)
+    setProxyError(res.ok ? '' : res.error)
   }
 
   const onDismissPendingProxy = async () => {
-    const nextState = await sendMessage(Messages.set_openai_credentials, { dismissPendingProxy: true }, 'background')
-    setPendingProxy(nextState.pendingProxy)
+    const expected = pendingProxy()
+    if (!expected) return
+    const res = await sendMessage(Messages.set_openai_credentials, { dismissPendingProxy: expected }, 'background')
+    setPendingProxy(res.state.pendingProxy)
+    setProxyError(res.ok ? '' : res.error)
   }
 
   const onPromptChange = (e: Event) => {

@@ -1,14 +1,18 @@
-import { settings, MarkStyles } from './settings'
+import { settings, DEFAULT_SETTINGS, MarkStyles, isValidHexColor } from './settings'
 import { invertHexColor } from './utils'
 
 export function genMarkStyle() {
   const unknownSelector = `::highlight(wh-unknown)`
   const contextSelector = `::highlight(wh-context)`
   const markStyle = settings().markStyle ?? MarkStyles[0]
-  const textColor0 = invertHexColor(settings()['colors'][0])
-  const textColor1 = invertHexColor(settings()['colors'][1])
-  const bgColor0 = settings()['colors'][0]
-  const bgColor1 = settings()['colors'][1]
+  if (markStyle === 'none') {
+    return ''
+  }
+  const rawColors = settings()['colors'] ?? DEFAULT_SETTINGS.colors
+  const bgColor0 = isValidHexColor(rawColors[0]) ? rawColors[0] : DEFAULT_SETTINGS.colors[0]
+  const bgColor1 = isValidHexColor(rawColors[1]) ? rawColors[1] : DEFAULT_SETTINGS.colors[1]
+  const textColor0 = invertHexColor(bgColor0)
+  const textColor1 = invertHexColor(bgColor1)
 
   const cssVars = `
     :root {
@@ -30,8 +34,6 @@ export function genMarkStyle() {
   `
 
   switch (markStyle) {
-    case 'none':
-      return ''
     case 'text':
       style += `
         ${unknownSelector} {

@@ -646,19 +646,23 @@ async function readStorageAndHighlight(lifeGen: number, renGen: number): Promise
   const result = await chrome.storage.local.get(['dict', StorageKey.context])
   if (lifeGen !== lifecycleGeneration || !isEnabled) return false
 
-  fullDict = result.dict || (await waitForDictPrepare())
+  const nextFullDict: WordInfoMap = result.dict || (await waitForDictPrepare())
   if (lifeGen !== lifecycleGeneration || !isEnabled) return false
 
-  originToFormsMap = buildOriginToFormsIndex(fullDict)
-  dict = await getSelectedDicts(fullDict)
+  const nextOriginToFormsMap = buildOriginToFormsIndex(nextFullDict)
+  const nextDict = await getSelectedDicts(nextFullDict)
   if (lifeGen !== lifecycleGeneration || !isEnabled) return false
 
-  wordsKnown = await getAllKnownSync()
+  const nextWordsKnown = await getAllKnownSync(nextFullDict)
   if (lifeGen !== lifecycleGeneration || !isEnabled) return false
 
-  // If a newer render refresh superseded this one while still enabled, skip stale DOM paint
+  // Commit module-level state ONLY after verifying BOTH lifecycle & render generations
   if (renGen !== renderGeneration) return true
 
+  fullDict = nextFullDict
+  originToFormsMap = nextOriginToFormsMap
+  dict = nextDict
+  wordsKnown = nextWordsKnown
   contexts = result[StorageKey.context] || {}
   highlight(document.body)
   return true

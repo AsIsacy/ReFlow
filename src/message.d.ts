@@ -1,11 +1,14 @@
 import { ProtocolWithReturn } from 'webext-bridge'
 import { Messages, WordContext } from './constant'
+import type { SettingType } from './lib/settings'
 
 export type OpenAICredentialsPayload = {
   apiKey?: string
   apiProxy?: string
-  approvePendingProxy?: boolean
-  dismissPendingProxy?: boolean
+  /** Exact pending proxy URL displayed in UI; must match stored pendingProxy to approve. */
+  approvePendingProxy?: string
+  /** Exact pending proxy URL displayed in UI; must match stored pendingProxy to dismiss. */
+  dismissPendingProxy?: string
   onlyIfEmpty?: boolean
 }
 
@@ -13,6 +16,11 @@ export type OpenAICredentialsState = {
   apiKey: string
   apiProxy: string
   pendingProxy: string
+}
+
+export type SettingsPatchPayload = {
+  patch: Partial<SettingType>
+  updateTime?: number
 }
 
 declare module 'webext-bridge' {
@@ -30,8 +38,19 @@ declare module 'webext-bridge' {
       string | { isError: boolean; message: string }
     >
     [Messages.ai_explain]: ProtocolWithReturn<{ word: string; text: string }, string>
-    [Messages.set_openai_credentials]: ProtocolWithReturn<OpenAICredentialsPayload, OpenAICredentialsState>
-    [Messages.sync_drive]: ProtocolWithReturn<{ interactive: boolean }, { ok: true; time: number } | { ok: false; error: string }>
+    [Messages.set_openai_credentials]: ProtocolWithReturn<
+      OpenAICredentialsPayload,
+      { ok: true; state: OpenAICredentialsState } | { ok: false; error: string; state: OpenAICredentialsState }
+    >
+    [Messages.update_settings]: ProtocolWithReturn<SettingsPatchPayload, SettingType>
+    [Messages.restore_backup]: ProtocolWithReturn<
+      { rawJson: string },
+      { ok: true } | { ok: false; error: string }
+    >
+    [Messages.sync_drive]: ProtocolWithReturn<
+      { interactive: boolean },
+      { ok: true; time: number } | { ok: false; error: string }
+    >
     [Messages.sync_gist]: ProtocolWithReturn<
       { token: string; gistId: string },
       { ok: true; time: number } | { ok: false; error: string }

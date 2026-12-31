@@ -13,18 +13,48 @@ const BUCKET_SIZE = 400
 export const BUCKET_PREFIX = '_b_'
 const BUCKET_INDICES = Array.from({ length: TOTAL_INDEX / BUCKET_SIZE }, (_, i) => BUCKET_PREFIX + i)
 
+export const UNINDEXED_SHARD_PREFIX = '_u_'
+const MAX_UNINDEXED_SHARDS = 32
+const UNINDEXED_SHARD_MAX_BYTES = 6000
+const UNINDEXED_SHARD_KEYS = Array.from({ length: MAX_UNINDEXED_SHARDS }, (_, i) => `${UNINDEXED_SHARD_PREFIX}${i}`)
+
 type BucketIndex = (typeof BUCKET_INDICES)[number]
 
 let storageOpChain: Promise<unknown> = Promise.resolve()
 
 /**
  * Single serialized queue for read-modify-write mutations on known words,
- * contexts, tombstones, and sync merges within the service worker.
+ * contexts, tombstones, restores, and sync merges within the service worker.
  */
 export function runStorageOperation<T>(task: () => Promise<T>): Promise<T> {
   const next = storageOpChain.catch(() => {}).then(task)
   storageOpChain = next.catch(() => {})
   return next
+}
+
+/**
+ * Tracks sync key values just written by local projection/restore/migration operations so
+ * `reconcileSyncKnownChanges` does not misclassify our own projection writeback as a fresh
+ * user edit from another device with a forged newer timestamp.
+ */
+const expectedProjectionSignatures = new Map<string, string>()
+
+function recordProjectionWrite(key: string, value: unknown) {
+  expectedProjectionSignatures.set(key, JSON.stringify(value))
+}
+
+function consumeMatchingProjectionWrite(key: string, newValue: unknown): boolean {
+  const expected = expectedProjectionSignatures.get(key)
+  if (expected === undefined) return false
+  if (expected === JSON.stringify(newValue)) {
+    expectedProjectionSignatures.delete(key)
+    return true
+  }
+  return false
+}
+
+export function clearExpectedProjectionSignatures() {
+  expectedProjectionSignatures.clear()
 }
 
 function indexBitmap2Words(bucketIndex: number, bitmap: string, indexedWords: string[]) {
@@ -52,6 +82,63 @@ function getIndexedWords(dict?: WordInfoMap) {
   return indexedWords
 }
 
+function utf8ByteLength(str: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(str).length
+  }
+  return str.length * 2
+}
+
+/**
+ * Shards sorted unindexed words into chunks well below Chrome Sync's 8KB per-item limit.
+ */
+export function shardUnindexedWords(words: string[]): string[][] {
+  const sorted = Array.from(new Set(words.filter(w => typeof w === 'string' && w.length > 0))).sort()
+  if (sorted.length === 0) return []
+
+  const shards: string[][] = []
+  let current: string[] = []
+  let currentBytes = 2 // "[]"
+
+  for (const word of sorted) {
+    const entryBytes = utf8ByteLength(JSON.stringify(word)) + (current.length > 0 ? 1 : 0)
+    if (current.length > 0 && currentBytes + entryBytes > UNINDEXED_SHARD_MAX_BYTES) {
+      shards.push(current)
+      current = [word]
+      currentBytes = 2 + utf8ByteLength(JSON.stringify(word))
+    } else {
+      current.push(word)
+      currentBytes += entryBytes
+    }
+  }
+  if (current.length > 0) {
+    shards.push(current)
+  }
+  if (shards.length > MAX_UNINDEXED_SHARDS) {
+    throw new Error(`Unindexed known words exceed maximum supported shard count (${MAX_UNINDEXED_SHARDS}).`)
+  }
+  return shards
+}
+
+function collectUnindexedWordsFromRecord(record: Record<string, any>): string[] {
+  const words = new Set<string>()
+  const legacySingle = record[StorageKey.unindexed_known]
+  if (Array.isArray(legacySingle)) {
+    for (const w of legacySingle) {
+      if (typeof w === 'string' && w) words.add(w)
+    }
+  }
+  for (const key of UNINDEXED_SHARD_KEYS) {
+    const arr = record[key]
+    if (Array.isArray(arr)) {
+      for (const w of arr) {
+        if (typeof w === 'string' && w) words.add(w)
+      }
+    }
+  }
+  return Array.from(words)
+}
+
 /**
  * Deterministic 128-bit hex hash (zero plaintext leakage, synchronous across all contexts).
  */
@@ -63,7 +150,7 @@ function deterministicHash128(input: string): string {
       let h = seed >>> 0
       const prime = primes[lane]
       for (let i = 0; i < input.length; i++) {
-        h ^= input.charCodeAt(i) + ((lane + 1) * 31)
+        h ^= input.charCodeAt(i) + (lane + 1) * 31
         h = Math.imul(h, prime) >>> 0
         h = ((h << 13) | (h >>> 19)) >>> 0
       }
@@ -181,10 +268,11 @@ export async function getAllKnownSync(loadedDict?: WordInfoMap) {
   }
 
   const dict = loadedDict ?? ((await getLocalValue(StorageKey.dict)) as WordInfoMap | undefined)
-  const record = (await chrome.storage.sync.get([...BUCKET_INDICES, StorageKey.unindexed_known])) as Record<
-    string,
-    any
-  >
+  const record = (await chrome.storage.sync.get([
+    ...BUCKET_INDICES,
+    ...UNINDEXED_SHARD_KEYS,
+    StorageKey.unindexed_known
+  ])) as Record<string, any>
 
   const words: string[] = []
   if (dict && Object.keys(dict).length > 0) {
@@ -196,12 +284,7 @@ export async function getAllKnownSync(loadedDict?: WordInfoMap) {
     }
   }
 
-  const unindexed = record[StorageKey.unindexed_known]
-  if (Array.isArray(unindexed)) {
-    for (const w of unindexed) {
-      if (typeof w === 'string' && w) words.push(w)
-    }
-  }
+  words.push(...collectUnindexedWordsFromRecord(record))
 
   return Object.fromEntries(words.map(word => [word, 'o'])) as WordMap
 }
@@ -219,11 +302,13 @@ function valueAsArray(value: string[] | string) {
 /**
  * Surgical bit-level patcher: ONLY flips bits for words explicitly present in `wordChanges`.
  * Unrelated words sharing the same 400-bit bucket are preserved untouched from latest remote sync.
+ * Unindexed words are stored across size-bounded `_u_*` shards to respect Chrome Sync's 8KB item quota.
  */
 export async function patchKnownWordsInSync(
   wordChanges: Record<string, 'known' | 'unknown'>,
   dict: WordInfoMap,
-  updateTime: number = Date.now()
+  updateTime?: number,
+  options: { isProjection?: boolean } = {}
 ): Promise<boolean> {
   const bucketOps = new Map<BucketIndex, Array<{ itemIndex: number; bit: '0' | '1' }>>()
   const unindexedOps = new Map<string, 'known' | 'unknown'>()
@@ -246,6 +331,7 @@ export async function patchKnownWordsInSync(
   }
 
   const toSyncWrite: Record<string, any> = {}
+  const toSyncRemove: string[] = []
 
   if (bucketOps.size > 0) {
     const targetBuckets = Array.from(bucketOps.keys())
@@ -268,9 +354,12 @@ export async function patchKnownWordsInSync(
   }
 
   if (unindexedOps.size > 0) {
-    const existingRaw = await getSyncValue(StorageKey.unindexed_known)
-    const existingArr: string[] = Array.isArray(existingRaw) ? existingRaw.filter((w): w is string => typeof w === 'string') : []
-    const nextSet = new Set(existingArr)
+    const existingRecord = (await chrome.storage.sync.get([
+      ...UNINDEXED_SHARD_KEYS,
+      StorageKey.unindexed_known
+    ])) as Record<string, any>
+    const existingWords = collectUnindexedWordsFromRecord(existingRecord)
+    const nextSet = new Set(existingWords)
     for (const [word, state] of unindexedOps.entries()) {
       if (state === 'known') {
         nextSet.add(word)
@@ -278,21 +367,60 @@ export async function patchKnownWordsInSync(
         nextSet.delete(word)
       }
     }
-    const nextArr = Array.from(nextSet).sort()
-    if (JSON.stringify(nextArr) !== JSON.stringify([...existingArr].sort())) {
-      toSyncWrite[StorageKey.unindexed_known] = nextArr
+
+    const nextShards = shardUnindexedWords(Array.from(nextSet))
+    for (let i = 0; i < MAX_UNINDEXED_SHARDS; i++) {
+      const key = `${UNINDEXED_SHARD_PREFIX}${i}`
+      const prevShard = existingRecord[key]
+      const nextShard = nextShards[i]
+      if (nextShard) {
+        if (JSON.stringify(prevShard) !== JSON.stringify(nextShard)) {
+          toSyncWrite[key] = nextShard
+        }
+      } else if (prevShard !== undefined) {
+        toSyncRemove.push(key)
+      }
+    }
+    if (existingRecord[StorageKey.unindexed_known] !== undefined) {
+      toSyncRemove.push(StorageKey.unindexed_known)
+    }
+  }
+
+  const hasWrites = Object.keys(toSyncWrite).length > 0
+  const hasRemovals = toSyncRemove.length > 0
+  if (!hasWrites && !hasRemovals) return false
+
+  if (options.isProjection) {
+    for (const [k, v] of Object.entries(toSyncWrite)) {
+      recordProjectionWrite(k, v)
+    }
+    for (const k of toSyncRemove) {
+      recordProjectionWrite(k, undefined)
+    }
+  }
+
+  if (updateTime !== undefined && Number.isFinite(updateTime)) {
+    const currentTs = (await getSyncValue(StorageKey.knwon_update_timestamp)) ?? 0
+    if (!options.isProjection || updateTime > currentTs) {
+      toSyncWrite[StorageKey.knwon_update_timestamp] = updateTime
     }
   }
 
   if (Object.keys(toSyncWrite).length > 0) {
-    toSyncWrite[StorageKey.knwon_update_timestamp] = updateTime
     await chrome.storage.sync.set(toSyncWrite)
-    return true
   }
-  return false
+  if (hasRemovals) {
+    await chrome.storage.sync.remove(toSyncRemove)
+  }
+  return true
 }
 
-export async function syncUpKnowns(words: string[], knownsInMemory: WordMap, updateTime: number = Date.now()) {
+export async function syncUpKnowns(
+  words: string[],
+  knownsInMemory: WordMap,
+  updateTime: number = Date.now(),
+  options: { isProjection?: boolean } = {}
+) {
   const dict = (await getLocalValue(StorageKey.dict)) as WordInfoMap | undefined
   if (!dict || Object.keys(dict).length === 0) {
     throw new Error('Dictionary is not ready yet; aborting known words sync.')
@@ -304,7 +432,7 @@ export async function syncUpKnowns(words: string[], knownsInMemory: WordMap, upd
     if (!word) continue
     changes[word] = word in knownsInMemory ? 'known' : 'unknown'
   }
-  await patchKnownWordsInSync(changes, dict, updateTime)
+  await patchKnownWordsInSync(changes, dict, updateTime, options)
 }
 
 export async function recordKnownMutations(
@@ -326,18 +454,25 @@ export async function recordKnownMutations(
 }
 
 /**
- * Reconciles Chrome Sync bitmap/unindexed diffs coming from another Chrome profile into
- * local `known_mutations` so cross-device Chrome Sync deletions are never reverted by older
- * Drive/Gist mutation logs.
+ * Reconciles Chrome Sync bitmap/unindexed diffs coming from ANOTHER Chrome profile into
+ * local `known_mutations`. Local projection writebacks (cloud merges, migrations, restores)
+ * are recognized via `expectedProjectionSignatures` and ignored so they never forge fresh timestamps.
  */
 export async function reconcileSyncKnownChanges(
   changes: { [key: string]: chrome.storage.StorageChange },
   loadedDict?: WordInfoMap,
   fallbackTimestamp: number = Date.now()
 ): Promise<WordMutationLog | null> {
-  const bucketEntries = Object.entries(changes).filter(([key]) => key.startsWith(BUCKET_PREFIX))
-  const unindexedChange = changes[StorageKey.unindexed_known]
-  if (bucketEntries.length === 0 && !unindexedChange) return null
+  const bucketEntries = Object.entries(changes).filter(([key, change]) => {
+    if (!key.startsWith(BUCKET_PREFIX)) return false
+    return !consumeMatchingProjectionWrite(key, change.newValue)
+  })
+  const unindexedEntries = Object.entries(changes).filter(([key, change]) => {
+    if (key !== StorageKey.unindexed_known && !key.startsWith(UNINDEXED_SHARD_PREFIX)) return false
+    return !consumeMatchingProjectionWrite(key, change.newValue)
+  })
+
+  if (bucketEntries.length === 0 && unindexedEntries.length === 0) return null
 
   const syncTs =
     typeof changes[StorageKey.knwon_update_timestamp]?.newValue === 'number'
@@ -381,9 +516,21 @@ export async function reconcileSyncKnownChanges(
     }
   }
 
-  if (unindexedChange) {
-    const oldSet = new Set<string>(Array.isArray(unindexedChange.oldValue) ? unindexedChange.oldValue : [])
-    const newSet = new Set<string>(Array.isArray(unindexedChange.newValue) ? unindexedChange.newValue : [])
+  if (unindexedEntries.length > 0) {
+    const oldSet = new Set<string>()
+    const newSet = new Set<string>()
+    for (const [, change] of unindexedEntries) {
+      if (Array.isArray(change.oldValue)) {
+        for (const w of change.oldValue) {
+          if (typeof w === 'string' && w) oldSet.add(w)
+        }
+      }
+      if (Array.isArray(change.newValue)) {
+        for (const w of change.newValue) {
+          if (typeof w === 'string' && w) newSet.add(w)
+        }
+      }
+    }
     for (const w of newSet) {
       if (!oldSet.has(w)) applyFlip(w, 'known')
     }
@@ -448,7 +595,7 @@ export function mergeKnownMaps(
 
 export async function mergeKnowns(
   gDriveKnowns?: WordMap,
-  _gDriveUpdateTime: number = 0,
+  gDriveUpdateTime: number = 0,
   remoteMutations?: WordMutationLog
 ) {
   const KnownSynced = await getAllKnownSync()
@@ -481,12 +628,45 @@ export async function mergeKnowns(
   }
 
   if (diffWords.length > 0) {
-    const mergedUpdateTime = Date.now()
-    await syncUpKnowns(diffWords, mergedOriginKnowns, mergedUpdateTime)
-    return [mergedOriginKnowns, mergedUpdateTime, mergedMutations] as const
+    // Use the real historical mutation timestamp (never forge Date.now() for imported older entries)
+    const maxDiffMutationTs = diffWords.reduce((max, w) => {
+      const ts = mergedMutations[w]?.timestamp ?? 0
+      return ts > max ? ts : max
+    }, 0)
+    const projectionTs = Math.max(syncUpdateTime, maxDiffMutationTs || gDriveUpdateTime)
+    await syncUpKnowns(diffWords, mergedOriginKnowns, projectionTs, { isProjection: true })
+    return [mergedOriginKnowns, projectionTs, mergedMutations] as const
   }
 
   return [mergedOriginKnowns, syncUpdateTime, mergedMutations] as const
+}
+
+/**
+ * Union-Find structure to connect context records sharing any primary ID or alias ID,
+ * ensuring edited folded records replace older alias snapshots cleanly instead of duplicating.
+ */
+class DisjointSet {
+  private parent = new Map<string, string>()
+
+  find(x: string): string {
+    const p = this.parent.get(x)
+    if (p === undefined) {
+      this.parent.set(x, x)
+      return x
+    }
+    if (p === x) return x
+    const root = this.find(p)
+    this.parent.set(x, root)
+    return root
+  }
+
+  union(a: string, b: string) {
+    const ra = this.find(a)
+    const rb = this.find(b)
+    if (ra !== rb) {
+      this.parent.set(rb, ra)
+    }
+  }
 }
 
 export function mergeContextMaps(
@@ -506,73 +686,83 @@ export function mergeContextMaps(
   const allWords = new Set([...Object.keys(localContexts), ...Object.keys(remoteContexts ?? {})])
 
   for (const word of allWords) {
-    const byId = new Map<string, WordContext>()
-
-    const ingest = (list?: WordContext[]) => {
+    const allItems: WordContext[] = []
+    const pushNormalized = (list?: WordContext[]) => {
       if (!Array.isArray(list)) return
       for (const raw of list) {
         const id = getContextStableId(raw)
         const aliases = getAllContextIds(raw).filter(a => a !== id)
-        const item: WordContext = {
+        allItems.push({
           ...raw,
           id,
           ...(aliases.length > 0 ? { aliases } : {}),
           updatedAt: raw.updatedAt ?? raw.timestamp ?? 0
-        }
-        const existing = byId.get(id)
-        if (!existing) {
-          byId.set(id, item)
-        } else {
-          const mergedAliases = Array.from(new Set([...getAllContextIds(existing), ...getAllContextIds(item)])).filter(
-            a => a !== id
-          )
-          const winner = (item.updatedAt ?? 0) > (existing.updatedAt ?? 0) ? item : existing
-          byId.set(id, {
-            ...winner,
-            id,
-            ...(mergedAliases.length > 0 ? { aliases: mergedAliases } : {})
-          })
-        }
-      }
-    }
-
-    ingest(localContexts[word])
-    ingest(remoteContexts?.[word])
-
-    // First fold identical text entries while preserving merged alias IDs so deleting
-    // the folded record tombstones every duplicate ID across devices.
-    const byText = new Map<string, WordContext>()
-    for (const item of byId.values()) {
-      const prev = byText.get(item.text)
-      if (!prev) {
-        byText.set(item.text, item)
-      } else {
-        const prevTime = prev.updatedAt ?? prev.timestamp ?? 0
-        const itemTime = item.updatedAt ?? item.timestamp ?? 0
-        const winner = itemTime > prevTime ? item : prev
-        const loser = winner === item ? prev : item
-        const combinedAliases = Array.from(new Set([...getAllContextIds(winner), ...getAllContextIds(loser)])).filter(
-          a => a !== winner.id
-        )
-        byText.set(item.text, {
-          ...winner,
-          ...(combinedAliases.length > 0 ? { aliases: combinedAliases } : {})
         })
       }
     }
 
-    // Drop any entry whose primary ID or any folded alias ID has a tombstone >= itemTime
+    pushNormalized(localContexts[word])
+    pushNormalized(remoteContexts?.[word])
+
+    if (allItems.length === 0) continue
+
+    // Step 1: Connect all records sharing any primary ID or alias ID into equivalence classes
+    const uf = new DisjointSet()
+    for (const item of allItems) {
+      const ids = getAllContextIds(item)
+      const anchor = ids[0]
+      uf.find(anchor)
+      for (let i = 1; i < ids.length; i++) {
+        uf.union(anchor, ids[i])
+      }
+    }
+
+    // Step 2: Pick the latest version within each connected component & union all its IDs
+    const components = new Map<string, { winner: WordContext; allIds: Set<string> }>()
+    for (const item of allItems) {
+      const ids = getAllContextIds(item)
+      const root = uf.find(ids[0])
+      const comp = components.get(root)
+      if (!comp) {
+        components.set(root, { winner: item, allIds: new Set(ids) })
+      } else {
+        for (const id of ids) comp.allIds.add(id)
+        const prevTime = comp.winner.updatedAt ?? comp.winner.timestamp ?? 0
+        const itemTime = item.updatedAt ?? item.timestamp ?? 0
+        if (itemTime > prevTime) {
+          comp.winner = item
+        }
+      }
+    }
+
+    // Step 3: Fold distinct components that have identical text, preserving all merged alias IDs
+    const byText = new Map<string, { winner: WordContext; allIds: Set<string> }>()
+    for (const comp of components.values()) {
+      const prev = byText.get(comp.winner.text)
+      if (!prev) {
+        byText.set(comp.winner.text, comp)
+      } else {
+        const prevTime = prev.winner.updatedAt ?? prev.winner.timestamp ?? 0
+        const currTime = comp.winner.updatedAt ?? comp.winner.timestamp ?? 0
+        const winner = currTime > prevTime ? comp.winner : prev.winner
+        const combinedIds = new Set([...prev.allIds, ...comp.allIds])
+        byText.set(winner.text, { winner, allIds: combinedIds })
+      }
+    }
+
+    // Step 4: Drop tombstoned items (checking every ID in the equivalence class)
     const surviving: WordContext[] = []
-    for (const item of byText.values()) {
-      const itemTime = item.updatedAt ?? item.timestamp ?? 0
-      const allIds = getAllContextIds(item)
-      const maxDeletedAt = allIds.reduce((max, id) => {
+    for (const { winner, allIds } of byText.values()) {
+      const itemTime = winner.updatedAt ?? winner.timestamp ?? 0
+      let maxDeletedAt = -1
+      for (const id of allIds) {
         const ts = mergedTombstones[id]
-        return ts !== undefined && ts > max ? ts : max
-      }, -1)
+        if (ts !== undefined && ts > maxDeletedAt) {
+          maxDeletedAt = ts
+        }
+      }
 
       if (maxDeletedAt >= itemTime) {
-        // Propagate tombstone to all folded alias IDs so older snapshots cannot resurrect it
         for (const id of allIds) {
           if (!mergedTombstones[id] || maxDeletedAt > mergedTombstones[id]) {
             mergedTombstones[id] = maxDeletedAt
@@ -580,7 +770,14 @@ export function mergeContextMaps(
         }
         continue
       }
-      surviving.push(item)
+
+      const primaryId = getContextStableId(winner)
+      const aliases = Array.from(allIds).filter(id => id !== primaryId)
+      surviving.push({
+        ...winner,
+        id: primaryId,
+        ...(aliases.length > 0 ? { aliases } : {})
+      })
     }
 
     if (surviving.length > 0) {
@@ -678,13 +875,14 @@ export async function migrateToBitmap(loadedDict?: WordInfoMap): Promise<void> {
     }
 
     if (expectedWords.size > 0) {
-      await patchKnownWordsInSync(allChanges, dict, Date.now())
+      await patchKnownWordsInSync(allChanges, dict, undefined, { isProjection: true })
 
-      // Verify EVERY migrated word (both bitmap-indexed and unindexed) is readable through the new path
-      const record = (await chrome.storage.sync.get([...BUCKET_INDICES, StorageKey.unindexed_known])) as Record<
-        string,
-        any
-      >
+      // Verify EVERY migrated word (both bitmap-indexed and sharded unindexed) is readable through the new path
+      const record = (await chrome.storage.sync.get([
+        ...BUCKET_INDICES,
+        ...UNINDEXED_SHARD_KEYS,
+        StorageKey.unindexed_known
+      ])) as Record<string, any>
       const indexedWords = getIndexedWords(dict)
       const persisted = new Set<string>()
 
@@ -694,10 +892,8 @@ export async function migrateToBitmap(loadedDict?: WordInfoMap): Promise<void> {
           persisted.add(w)
         }
       }
-      if (Array.isArray(record[StorageKey.unindexed_known])) {
-        for (const w of record[StorageKey.unindexed_known]) {
-          if (typeof w === 'string' && w) persisted.add(w)
-        }
+      for (const w of collectUnindexedWordsFromRecord(record)) {
+        persisted.add(w)
       }
 
       for (const word of expectedWords) {
