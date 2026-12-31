@@ -474,28 +474,42 @@ async function importLegacyCredentialsLocked(options?: {
 }
 
 /**
- * Explicit user-initiated compatibility cleanup of deprecated legacy credential fields
- * from `chrome.storage.sync.settings`.
- * Binds confirmation to `expectedSnapshotHash` and re-reads right before writing: if any new
- * legacy credential arrived before or during cleanup, imports it (if eligible) and ABORTS
- * without touching `sync.settings` so the user must review and re-confirm the updated snapshot.
+ * Explicit user-attested retirement of the deprecated legacy `chrome.storage.sync.settings` key.
+ * Requires `confirmLegacyDevicesUpgraded: true` and `expectedSnapshotHash` matching both entry and
+ * pre-removal reads, materializes `settings_v2` first so no preferences are lost, imports & verifies
+ * local credentials, and retires `StorageKey.settings` via `chrome.storage.sync.remove`.
  */
-async function purgeLegacyCredentialsLocked(expectedSnapshotHash?: string): Promise<void> {
+async function purgeLegacyCredentialsLocked(options: {
+  expectedSnapshotHash: string
+  confirmLegacyDevicesUpgraded: boolean
+}): Promise<void> {
   if (typeof chrome === 'undefined' || !chrome.storage?.sync || !chrome.storage?.local) return
+
+  if (!options.confirmLegacyDevicesUpgraded) {
+    throw new Error('Please confirm all older synced browsers (< v1.2.5) have been upgraded or signed out first.')
+  }
 
   const rawSettings = (await getSyncValue(StorageKey.settings)) as Record<string, any> | undefined
   if (!hasUnmigratedLegacyFields(rawSettings)) return
 
   const snapshotHash = computeLegacyCredentialsSnapshotHash(rawSettings)
-  if (expectedSnapshotHash !== undefined && expectedSnapshotHash !== snapshotHash) {
+  if (options.expectedSnapshotHash !== snapshotHash) {
     await importLegacyCredentialsLocked({ rawSettingsOverride: rawSettings })
     throw new Error('Legacy sync credentials changed before cleanup. Please review and confirm again.')
   }
 
-  // Import & verify credentials from this exact snapshot before scrubbing
+  // Ensure modern v2 preferences are materialized before retiring deprecated `StorageKey.settings`
+  const { hasV2, settings: currentPrefs, updatedAt } = await readSyncedSettingsWithTimestamp()
+  if (!hasV2) {
+    await chrome.storage.sync.set({
+      [StorageKey.settings_v2]: { data: currentPrefs, updatedAt: updatedAt || Date.now() } satisfies SettingsV2Envelope
+    })
+  }
+
+  // Import & verify credentials from this exact snapshot before retiring
   await importLegacyCredentialsLocked({ rawSettingsOverride: rawSettings })
 
-  // Re-read immediately prior to scrubbing: abort if any legacy credential field changed in the interim!
+  // Re-read immediately prior to retiring: abort if any legacy credential field changed in the interim
   const latestRaw = (await getSyncValue(StorageKey.settings)) as Record<string, any> | undefined
   if (!hasUnmigratedLegacyFields(latestRaw)) return
 
@@ -505,8 +519,7 @@ async function purgeLegacyCredentialsLocked(expectedSnapshotHash?: string): Prom
     throw new Error('Legacy sync credentials changed during cleanup. Please review and confirm again.')
   }
 
-  const scrubbed = sanitizeSettingsForSync(latestRaw)
-  await chrome.storage.sync.set({ [StorageKey.settings]: scrubbed })
+  await chrome.storage.sync.remove(StorageKey.settings)
 }
 
 export function migrateLegacyCredentialsFromSync(): Promise<{ hasLegacySyncCredentials: boolean }> {
@@ -515,9 +528,12 @@ export function migrateLegacyCredentialsFromSync(): Promise<{ hasLegacySyncCrede
   })
 }
 
-export function purgeLegacyCredentialsFromSync(expectedSnapshotHash?: string): Promise<void> {
+export function purgeLegacyCredentialsFromSync(options: {
+  expectedSnapshotHash: string
+  confirmLegacyDevicesUpgraded: boolean
+}): Promise<void> {
   return runCredentialOperation(async () => {
-    await purgeLegacyCredentialsLocked(expectedSnapshotHash)
+    await purgeLegacyCredentialsLocked(options)
   })
 }
 

@@ -69,12 +69,6 @@ export enum StorageKey {
   'openai_legacy_import_state' = 'openai_legacy_import_state',
   'gdrive_sync_enabled' = 'gdrive_sync_enabled',
   'known_mutations' = 'known_mutations',
-  'inferred_known_mutations' = 'inferred_known_mutations',
-  'pending_sync_flips' = 'pending_sync_flips',
-  'last_committed_unindexed' = 'last_committed_unindexed',
-  'last_applied_commit_tx' = 'last_applied_commit_tx',
-  'known_sync_ops' = 'known_sync_ops',
-  'known_sync_commit' = 'known_sync_commit',
   'context_tombstones' = 'context_tombstones',
   'unindexed_known' = 'unindexed_known'
 }

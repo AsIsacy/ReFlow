@@ -16,6 +16,7 @@ export const OpenAISetting = () => {
   const [pendingProxy, setPendingProxy] = createSignal('')
   const [hasLegacySyncCredentials, setHasLegacySyncCredentials] = createSignal(false)
   const [legacySyncSnapshotHash, setLegacySyncSnapshotHash] = createSignal('')
+  const [confirmLegacyUpgraded, setConfirmLegacyUpgraded] = createSignal(false)
   const [proxyError, setProxyError] = createSignal('')
 
   onMount(() => {
@@ -101,16 +102,22 @@ export const OpenAISetting = () => {
 
   const onPurgeLegacySyncCredentials = async () => {
     const expectedHash = legacySyncSnapshotHash()
-    if (!expectedHash) return
+    if (!expectedHash || !confirmLegacyUpgraded()) return
     const res = await sendMessage(
       Messages.set_openai_credentials,
-      { purgeLegacySyncCredentials: expectedHash },
+      {
+        purgeLegacySyncCredentials: {
+          expectedSnapshotHash: expectedHash,
+          confirmLegacyDevicesUpgraded: true
+        }
+      },
       'background'
     )
     setApiKey(res.state.apiKey)
     setPendingProxy(res.state.pendingProxy)
     setHasLegacySyncCredentials(res.state.hasLegacySyncCredentials)
     setLegacySyncSnapshotHash(res.state.legacySyncSnapshotHash)
+    setConfirmLegacyUpgraded(false)
     setProxyError(res.ok ? '' : res.error)
   }
 
@@ -222,10 +229,23 @@ export const OpenAISetting = () => {
             <Show when={hasLegacySyncCredentials()}>
               <div class="alert py-2 px-3 text-xs flex flex-col items-start gap-2 mt-1">
                 <span class="text-left">
-                  Legacy credentials still exist in Chrome Sync from an older version. After upgrading all synced
-                  browsers to v1.2.5+, you can remove them from Chrome Sync.
+                  Legacy credentials still exist in Chrome Sync from an older version.
                 </span>
-                <button type="button" class="btn btn-xs btn-outline" onclick={onPurgeLegacySyncCredentials}>
+                <label class="flex items-start gap-2 text-left cursor-pointer">
+                  <input
+                    type="checkbox"
+                    class="checkbox checkbox-xs mt-0.5"
+                    checked={confirmLegacyUpgraded()}
+                    onChange={e => setConfirmLegacyUpgraded(e.currentTarget.checked)}
+                  />
+                  <span>I have upgraded or signed out all older ReFlow (&lt; v1.2.5) browsers on this Sync profile.</span>
+                </label>
+                <button
+                  type="button"
+                  class="btn btn-xs btn-outline"
+                  disabled={!confirmLegacyUpgraded()}
+                  onclick={onPurgeLegacySyncCredentials}
+                >
                   Remove legacy credentials from Sync
                 </button>
               </div>

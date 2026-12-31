@@ -9,8 +9,15 @@ export type OpenAICredentialsPayload = {
   approvePendingProxy?: string
   /** Exact pending proxy URL displayed in UI; must match stored pendingProxy to dismiss. */
   dismissPendingProxy?: string
-  /** Explicit user-confirmed cleanup of deprecated legacy credentials bound to displayed snapshot hash. */
-  purgeLegacySyncCredentials?: string
+  /**
+   * Explicit user-attested retirement of deprecated `chrome.storage.sync.settings` credentials.
+   * Requires both exact displayed snapshot hash AND explicit confirmation that legacy (< v1.2.5)
+   * writers on this Chrome Sync profile have been upgraded or signed out.
+   */
+  purgeLegacySyncCredentials?: {
+    expectedSnapshotHash: string
+    confirmLegacyDevicesUpgraded: boolean
+  }
   onlyIfEmpty?: boolean
 }
 

@@ -305,10 +305,6 @@ export async function restoreBackupInBackground(rawJson: string): Promise<WordMa
         StorageKey.context,
         StorageKey.context_tombstones,
         StorageKey.known_mutations,
-        StorageKey.inferred_known_mutations,
-        StorageKey.pending_sync_flips,
-        StorageKey.last_committed_unindexed,
-        StorageKey.last_applied_commit_tx,
         StorageKey.context_update_timestamp,
         StorageKey.openai_api_key
       ]
@@ -338,9 +334,6 @@ export async function restoreBackupInBackground(rawJson: string): Promise<WordMa
       const prevMutations = normalizeMutations(rawPrevMutations)
       const backupMutations = normalizeMutations(backup[StorageKey.known_mutations])
 
-      // Pick a single authoritative restoreTime >= Date.now() and strictly above any touched word's
-      // prior/backup mutation timestamp so large restores (1,500+ words) share a single `commit.defaultTs`
-      // without needing per-word exception ops.
       let maxTouchedMutationTs = 0
       for (const word of new Set([...Object.keys(targetKnown), ...Object.keys(currentKnown)])) {
         const pTs = prevMutations[word]?.timestamp ?? 0
@@ -361,17 +354,13 @@ export async function restoreBackupInBackground(rawJson: string): Promise<WordMa
       // 1. Every word in targetKnown gets known @ restoreTime
       // 2. Every word removed from currentKnown gets unknown @ restoreTime
       // 3. Every word absent from targetKnown preserves existing local & backup `unknown` records (max ts)
-      //    so restoring an unrelated backup never forgets earlier deletions and resurrects words on cloud sync.
       const nextMutations: WordMutationLog = {}
-      const wordTimestamps: Record<string, number> = {}
       for (const word of Object.keys(targetKnown)) {
         nextMutations[word] = { state: 'known', timestamp: restoreTime }
-        wordTimestamps[word] = restoreTime
       }
       for (const word of Object.keys(currentKnown)) {
         if (!(word in targetKnown)) {
           nextMutations[word] = { state: 'unknown', timestamp: restoreTime }
-          wordTimestamps[word] = restoreTime
         }
       }
       const absentUnknownWords = new Set<string>([
@@ -435,43 +424,31 @@ export async function restoreBackupInBackground(rawJson: string): Promise<WordMa
         }
       }
 
-      // Plan TWO-PHASE sync commit & snapshot exact prior sync values BEFORE mutating anything:
-      // - Phase 1 writes uncommitted bitmaps/shards/staged ops + runs removals
-      // - Phase 2 publishes `known_sync_commit`, `knwon_update_timestamp`, and `settings_v2`
-      //   ONLY AFTER Phase 1 succeeds, so a failed remove never publishes committed ops or settings to other devices.
+      // Plan ALL sync mutations & snapshot exact prior sync values BEFORE mutating anything
       const knownSyncPlan =
         Object.keys(wordChanges).length > 0
-          ? await planKnownWordsSyncPatch(wordChanges, dict, restoreTime, { isProjection: true, wordTimestamps })
-          : {
-              phase1Write: {},
-              phase1Remove: [],
-              phase2Commit: {},
-              finalUnindexedWords: Array.from(new Set(targetUnindexed)).sort(),
-              hasChanges: false
-            }
+          ? await planKnownWordsSyncPatch(wordChanges, dict, restoreTime, { isProjection: true })
+          : { toSyncWrite: {}, toSyncRemove: [], hasChanges: false }
 
       const sanitizedSettings = sanitizeSettingsForSync(backup[StorageKey.settings] ?? {})
       const settingsV2Envelope: SettingsV2Envelope = {
         data: sanitizedSettings,
         updatedAt: restoreTime
       }
-      const phase1Write: Record<string, any> = { ...knownSyncPlan.phase1Write }
-      const phase1Remove: string[] = [...knownSyncPlan.phase1Remove]
-      const phase2Commit: Record<string, any> = {
-        ...knownSyncPlan.phase2Commit,
+      const allSyncWrite: Record<string, any> = {
+        ...knownSyncPlan.toSyncWrite,
         [StorageKey.settings_v2]: settingsV2Envelope
       }
+      const allSyncRemove: string[] = [...knownSyncPlan.toSyncRemove]
 
-      for (const [k, v] of Object.entries({ ...phase1Write, ...phase2Commit })) {
+      for (const [k, v] of Object.entries(allSyncWrite)) {
         const bytes = utf8ByteLength(JSON.stringify(v))
         if (bytes > 8192) {
           throw new Error(`Restore payload exceeds Chrome Sync per-item quota for key "${k}" (${bytes} bytes).`)
         }
       }
 
-      const touchedSyncKeys = Array.from(
-        new Set([...Object.keys(phase1Write), ...phase1Remove, ...Object.keys(phase2Commit)])
-      )
+      const touchedSyncKeys = Array.from(new Set([...Object.keys(allSyncWrite), ...allSyncRemove]))
       const rawPrevSync = await chrome.storage.sync.get(touchedSyncKeys)
       const prevSync: Record<string, any> = JSON.parse(JSON.stringify(rawPrevSync))
 
@@ -479,45 +456,30 @@ export async function restoreBackupInBackground(rawJson: string): Promise<WordMa
         typeof prevLocal[StorageKey.openai_api_key] === 'string' ? prevLocal[StorageKey.openai_api_key].trim() : ''
       const shouldWriteLegacyKey = Boolean(legacyKey && !existingLocalApiKey)
 
-      let syncPhase1Written = false
-      let syncPhase2Committed = false
+      let syncSetSucceeded = false
       try {
         // Step 1: Commit ALL local state first so a local/credential error NEVER touches chrome.storage.sync
         await chrome.storage.local.set({
           [StorageKey.context]: nextContexts,
           [StorageKey.context_tombstones]: nextTombstones,
           [StorageKey.known_mutations]: nextMutations,
-          [StorageKey.inferred_known_mutations]: {},
-          [StorageKey.pending_sync_flips]: {},
-          [StorageKey.last_committed_unindexed]: knownSyncPlan.finalUnindexedWords,
           [StorageKey.context_update_timestamp]: restoreTime
         })
         if (shouldWriteLegacyKey) {
           await chrome.storage.local.set({ [StorageKey.openai_api_key]: legacyKey })
         }
 
-        // Step 2 (Phase 1): Write uncommitted bitmaps/shards/staged ops & remove obsolete shards
-        if (Object.keys(phase1Write).length > 0) {
-          recordProjectionWrites(phase1Write, phase1Remove)
-          await chrome.storage.sync.set(phase1Write)
-          syncPhase1Written = true
-        }
-        if (phase1Remove.length > 0) {
-          await chrome.storage.sync.remove(phase1Remove)
-        }
-
-        // Step 3 (Phase 2): Commit marker + settings_v2 (ONLY after all Phase 1 writes & removals succeeded)
-        recordProjectionWrites(phase2Commit)
-        await chrome.storage.sync.set(phase2Commit)
-        syncPhase2Committed = true
-        const committedTxId = phase2Commit[StorageKey.known_sync_commit]?.txId
-        if (typeof committedTxId === 'string' && committedTxId) {
-          await chrome.storage.local.set({ [StorageKey.last_applied_commit_tx]: committedTxId })
+        // Step 2: Commit bitmaps, unindexed shards, timestamps, and settings_v2 in a single sync.set
+        recordProjectionWrites(allSyncWrite, allSyncRemove)
+        await chrome.storage.sync.set(allSyncWrite)
+        syncSetSucceeded = true
+        if (allSyncRemove.length > 0) {
+          await chrome.storage.sync.remove(allSyncRemove)
         }
 
         setSettings(sanitizedSettings)
       } catch (err) {
-        if (syncPhase1Written || syncPhase2Committed) {
+        if (syncSetSucceeded) {
           try {
             const rollbackSyncSet: Record<string, any> = {}
             const rollbackSyncRemove: string[] = []

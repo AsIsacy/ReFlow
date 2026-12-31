@@ -12,8 +12,7 @@ import {
   reconcileSyncKnownChanges,
   sanitizeTombstones,
   BUCKET_PREFIX,
-  UNINDEXED_SHARD_PREFIX,
-  SYNC_OPS_SHARD_PREFIX
+  UNINDEXED_SHARD_PREFIX
 } from '../lib/storage'
 import {
   settings,
@@ -493,15 +492,8 @@ chrome.storage.onChanged.addListener(async (changes, namespace) => {
   if (
     namespace === 'sync' &&
     (changes[StorageKey.knwon_update_timestamp] ||
-      changes[StorageKey.known_sync_ops] ||
-      changes[StorageKey.known_sync_commit] ||
       changes[StorageKey.unindexed_known] ||
-      Object.keys(changes).some(
-        k =>
-          k.startsWith(BUCKET_PREFIX) ||
-          k.startsWith(UNINDEXED_SHARD_PREFIX) ||
-          k.startsWith(SYNC_OPS_SHARD_PREFIX)
-      ))
+      Object.keys(changes).some(k => k.startsWith(BUCKET_PREFIX) || k.startsWith(UNINDEXED_SHARD_PREFIX)))
   ) {
     await runStorageOperation(async () => {
       dict = dict ?? (await getLocalValue(StorageKey.dict))
