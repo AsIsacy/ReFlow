@@ -1,6 +1,6 @@
 {
   "name": "reflow",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "author": "AsIsacy",
   "description": "Learn English as you browse. See inline Chinese meanings, look up unfamiliar words, and save context from web pages and YouTube.",
   "type": "module",
@@ -20,6 +20,7 @@
     "zip": "vite build && rm -f release.zip.tmp && (cd build && zip -r ../release.zip.tmp . -x '.vite' '.vite/*') && mv -f release.zip.tmp release.zip",
     "preview": "vite preview",
     "test": "playwright test",
+    "test:unit": "vitest run",
     "fmt": "prettier --write '**/*.{tsx,ts,json,css,md}'"
   },
   "devDependencies": {
@@ -28,12 +29,14 @@
     "@types/chrome": "^0.0.263",
     "@types/node": "^22.5.1",
     "daisyui": "^4.9.0",
+    "happy-dom": "^15.11.7",
     "postcss-import": "^16.1.0",
     "postcss-nesting": "^12.1.0",
     "prettier": "^3.2.5",
     "typescript": "^5.4.3",
     "vite": "^5.2.7",
-    "vite-plugin-solid": "^2.10.2"
+    "vite-plugin-solid": "^2.10.2",
+    "vitest": "^2.1.8"
   },
   "dependencies": {
     "@neodrag/solid": "^2.0.4",

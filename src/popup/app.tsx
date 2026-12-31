@@ -5,13 +5,21 @@ import { settings, setSetting, executeScript, getLocalValue, isMatchURLPattern }
 import manifest from '../../manifest.json'
 import { StorageKey } from '../constant'
 
-const onFastModeToggle = () => {
-  executeScript(() => window.__toggleZenMode())
+const onFastModeToggle = async () => {
+  const tabs = await chrome.tabs.query({ active: true, currentWindow: true })
+  const tabId = tabs[0]?.id
+  if (!tabId) return
+  try {
+    await chrome.tabs.sendMessage(tabId, { action: 'toggle_zen_mode' }, { frameId: 0 })
+  } catch {
+    // Fallback for pages where runtime messaging is not reachable
+    executeScript(() => window.__toggleZenMode?.())
+  }
 }
 
 const onPdfViewer = () => {
   chrome.tabs.create({
-    url: `https://mozilla.github.io/pdf.js/web/viewer.html?file=${chrome.runtime.getURL('elephant.pdf')}`
+    url: 'https://mozilla.github.io/pdf.js/web/viewer.html'
   })
   return false
 }
@@ -41,6 +49,7 @@ export const App = () => {
 
   const onToggleBlacklist = async () => {
     const [inBlocklist, host, blacklist, matchedRule] = await getBannedState()
+    if (!host) return
     const newBlacklist = inBlocklist ? blacklist.filter(h => h !== matchedRule) : [...blacklist, host]
     setIsBanned(!inBlocklist)
     await setSetting('blacklist', newBlacklist)
@@ -54,7 +63,15 @@ export const App = () => {
 
   const getBannedState = async () => {
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true })
-    const host = new URL(tabs[0].url!).host
+    const rawUrl = tabs[0]?.url
+    let host = ''
+    if (rawUrl) {
+      try {
+        host = new URL(rawUrl).host
+      } catch {
+        host = ''
+      }
+    }
     const blacklist = settings()['blacklist']
     const [inBlocklist, matchedRule] = isMatchURLPattern(blacklist, host)
     return [inBlocklist, host, blacklist, matchedRule] as const

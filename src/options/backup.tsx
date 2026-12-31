@@ -1,15 +1,16 @@
-import { createSignal, Show } from 'solid-js'
-import { StorageKey } from '../constant'
-import { downloadAsJsonFile, resotreSettings, settings, setSetting } from '../lib'
+import { createSignal, onCleanup, onMount, Show } from 'solid-js'
+import { sendMessage } from 'webext-bridge/options'
+import { Messages, StorageKey } from '../constant'
+import { downloadAsJsonFile } from '../lib'
 import {
   getGithubToken as getGithubTokenFromStorage,
   setGithubToken as setGithubTokenToStorage,
   getGithubGistId as getGithubGistIdFromStorage,
   setGithubGistId as setGithubGistIdToStorage
 } from '../lib/settings'
-import { syncUpKnowns, getLocalValue } from '../lib/storage'
+import { getLocalValue, getSyncValue } from '../lib/storage'
 import { Note } from './note'
-import { syncWithDrive, getBackupData, syncWithGist } from '../lib/backup/sync'
+import { getBackupData } from '../lib/backup/sync'
 import { formatTime } from '../lib/utils'
 import { isMobile, isValidAuthToken } from '../lib/backup/drive'
 
@@ -24,6 +25,7 @@ export const Backup = () => {
   const [latestGistSyncTime, setLatestGistSyncTime] = createSignal(0)
   const [gistSyncFailedMessage, setGistSyncFailedMessage] = createSignal('')
   const [githubToken, setGithubToken] = createSignal('')
+  const [showGithubToken, setShowGithubToken] = createSignal(false)
   const [githubGistId, setGithubGistId] = createSignal('')
 
   const onGDriveTokenInput = (e: Event) => {
@@ -84,21 +86,37 @@ export const Backup = () => {
     }
   })
 
-  // Load and migrate github token/gistId
-  Promise.all([getGithubTokenFromStorage(), getGithubGistIdFromStorage()]).then(([token, gistId]) => {
-    // Migration: check if they exist in old settings
-    const currentSettings = settings() as any
-    if (!token && currentSettings.githubToken) {
-      token = currentSettings.githubToken
-      setGithubTokenToStorage(token)
-    }
-    if (!gistId && currentSettings.githubGistId) {
-      gistId = currentSettings.githubGistId
-      setGithubGistIdToStorage(gistId)
-    }
+  // Load GitHub token/gistId and subscribe to updates (including background migration from legacy raw sync settings)
+  onMount(() => {
+    Promise.all([
+      getGithubTokenFromStorage(),
+      getGithubGistIdFromStorage(),
+      getSyncValue(StorageKey.settings)
+    ]).then(([token, gistId, rawSettings]) => {
+      if (!token && rawSettings?.githubToken) {
+        token = rawSettings.githubToken
+        setGithubTokenToStorage(token)
+      }
+      if (!gistId && rawSettings?.githubGistId) {
+        gistId = rawSettings.githubGistId
+        setGithubGistIdToStorage(gistId)
+      }
 
-    if (token) setGithubToken(token)
-    if (gistId) setGithubGistId(gistId)
+      if (token) setGithubToken(token)
+      if (gistId) setGithubGistId(gistId)
+    })
+
+    const onStorageChange = (changes: { [key: string]: chrome.storage.StorageChange }, namespace: string) => {
+      if (namespace !== 'sync') return
+      if (changes[StorageKey.github_token]) {
+        setGithubToken(changes[StorageKey.github_token].newValue || '')
+      }
+      if (changes[StorageKey.github_gist_id]) {
+        setGithubGistId(changes[StorageKey.github_gist_id].newValue || '')
+      }
+    }
+    chrome.storage.onChanged.addListener(onStorageChange)
+    onCleanup(() => chrome.storage.onChanged.removeListener(onStorageChange))
   })
 
   const toastS = (message: string) => {
@@ -142,19 +160,11 @@ export const Backup = () => {
   }
 
   const restoreData = async (data: string) => {
-    if (typeof data !== 'string') return
-    const json = JSON.parse(data)
-    if (!json[StorageKey.known]) {
-      toastE('invalid file️')
-      return
+    if (typeof data !== 'string') throw new Error('Invalid backup data')
+    const res = await sendMessage(Messages.restore_backup, { rawJson: data }, 'background')
+    if (!res.ok) {
+      throw new Error(res.error)
     }
-    const updateTime = Date.now()
-    await chrome.storage.local.set({
-      [StorageKey.context]: json[StorageKey.context] ?? {},
-      [StorageKey.context_update_timestamp]: updateTime
-    })
-    syncUpKnowns(Object.keys(json[StorageKey.known] ?? {}), json[StorageKey.known], updateTime)
-    await resotreSettings(json[StorageKey.settings])
   }
 
   const onBackup = async () => {
@@ -168,8 +178,11 @@ export const Backup = () => {
     if (syning()) return
     setSyning(true)
     try {
-      const latestSyncTime = await syncWithDrive(true)
-      setLatestSyncTime(latestSyncTime)
+      const res = await sendMessage(Messages.sync_drive, { interactive: true }, 'background')
+      if (!res.ok) {
+        throw new Error(res.error)
+      }
+      setLatestSyncTime(res.time)
       setSyncFailedMessage('')
       setSyning(false)
       toastS('sync success')
@@ -190,8 +203,11 @@ export const Backup = () => {
     }
     setGithubSyning(true)
     try {
-      const latestSyncTime = await syncWithGist(token, gistId)
-      setLatestGistSyncTime(latestSyncTime)
+      const res = await sendMessage(Messages.sync_gist, { token, gistId }, 'background')
+      if (!res.ok) {
+        throw new Error(res.error)
+      }
+      setLatestGistSyncTime(res.time)
       setGistSyncFailedMessage('')
       toastS('sync success')
     } catch (e: any) {
@@ -252,13 +268,23 @@ export const Backup = () => {
         <div class="divider">OR</div>
 
         <div class="grid gap-4 mt-1 mb-2">
-          <input
-            type="text"
-            class="input input-bordered text-sm"
-            placeholder="Github Token"
-            value={githubToken()}
-            oninput={onGithubTokenInput}
-          />
+          <div class="join w-full">
+            <input
+              type={showGithubToken() ? 'text' : 'password'}
+              autocomplete="off"
+              class="input input-bordered join-item w-full text-sm"
+              placeholder="Github Token"
+              value={githubToken()}
+              oninput={onGithubTokenInput}
+            />
+            <button
+              type="button"
+              class="btn join-item text-xs"
+              onclick={() => setShowGithubToken(!showGithubToken())}
+            >
+              {showGithubToken() ? 'Hide' : 'Show'}
+            </button>
+          </div>
           <input
             type="text"
             class="input input-bordered text-sm"

@@ -22,7 +22,7 @@ export const App = () => {
   const [aiSession, setAiSession] = createSignal<AITextSession>()
 
   createEffect(() => {
-    if (!window.ai) return false
+    if (typeof window.ai?.canCreateTextSession !== 'function') return false
     window.ai.canCreateTextSession().then(async status => {
       if (status === 'readily') {
         const session = await window.ai.createTextSession()
@@ -225,7 +225,7 @@ export const App = () => {
                       </Show>
                     </Show>
 
-                    <For each={contexts.reverse()}>
+                    <For each={[...contexts].reverse()}>
                       {(context, i) => (
                         <div>
                           {i() !== 0 && <div class="divider my-0"></div>}

@@ -51,9 +51,12 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Typecheck and build
+      - name: Typecheck, unit tests, and build
         run: |
           pnpm exec tsc --noEmit
+          if node -e "const pkg = require('./package.json'); process.exit(pkg.scripts && pkg.scripts['test:unit'] ? 0 : 1)"; then
+            pnpm test:unit
+          fi
           pnpm build
 
       - name: Package extension zip

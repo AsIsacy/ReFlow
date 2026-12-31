@@ -1,5 +1,6 @@
 import { createResource, createEffect, Switch, Match, onCleanup, onMount } from 'solid-js'
 import { Adapter } from './adapters'
+import { sanitizeHtml } from '../lib/sanitize'
 
 type Props = {
   word: string
@@ -38,6 +39,12 @@ export function Dict(props: Props) {
     dictAdapter.unbindRootClickEvent?.()
   })
 
+  const safeHtml = () => {
+    const raw = def()
+    if (!raw) return ''
+    return sanitizeHtml(raw)
+  }
+
   return (
     <div id="word_dict" ref={root!}>
       <Switch fallback={<Loading />}>
@@ -48,7 +55,7 @@ export function Dict(props: Props) {
           </div>
         </Match>
         <Match when={!def.loading && def()}>
-          <div class="__dict_container" innerHTML={def()}></div>
+          <div class="__dict_container" innerHTML={safeHtml()}></div>
         </Match>
       </Switch>
     </div>

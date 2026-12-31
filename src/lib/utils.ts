@@ -1,6 +1,17 @@
+const escapeRegExp = (str: string) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
 export const safeEmphasizeWordInText = (text: string = '', word: string, tag: string = 'b') => {
-  const regex = new RegExp('(<.*>)?(' + word + ')(</.*>)?', 'gi')
-  return text.replaceAll('<', '&lt;').replaceAll('>', '&gt;').replace(regex, `$1<${tag}>$2</${tag}>$3`)
+  const escapedText = text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+  const terms = word
+    .split('|')
+    .map(w => w.trim())
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegExp)
+
+  if (terms.length === 0) return escapedText
+  const regex = new RegExp(`\\b(${terms.join('|')})\\b`, 'gi')
+  return escapedText.replace(regex, `<${tag}>$1</${tag}>`)
 }
 
 export const getFaviconUrl = () => {

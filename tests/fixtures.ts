@@ -9,32 +9,40 @@ export const test = base.extend<{
     const dirname = import.meta.dirname
     const pathToExtension = path.join(dirname, '../build')
     const browserContext = await chromium.launchPersistentContext('', {
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
       headless: false,
-      args: [`--disable-extensions-except=${pathToExtension}`, '--headless=chromium'],
+      args: [
+        `--disable-extensions-except=${pathToExtension}`,
+        `--load-extension=${pathToExtension}`,
+        '--headless=chromium'
+      ],
       ignoreDefaultArgs: ['--disable-component-extensions-with-background-pages']
     })
 
-    let [background] = browserContext.serviceWorkers()
-    if (!background) background = await browserContext.waitForEvent('serviceworker')
-    await expect
-      .poll(
-        async () => {
-          return background.evaluate(async () => {
-            if (!globalThis.chrome?.storage?.local) return false
-            const bytes = await chrome.storage.local.getBytesInUse('dict')
-            return bytes > 0
-          })
-        },
-        { intervals: [250, 500, 1000], timeout: 15000 }
-      )
-      .toBe(true)
+    try {
+      let [background] = browserContext.serviceWorkers()
+      if (!background) background = await browserContext.waitForEvent('serviceworker', { timeout: 20000 })
+      await expect
+        .poll(
+          async () => {
+            return background.evaluate(async () => {
+              if (!globalThis.chrome?.storage?.local) return false
+              const bytes = await chrome.storage.local.getBytesInUse('dict')
+              return bytes > 0
+            })
+          },
+          { intervals: [250, 500, 1000], timeout: 20000 }
+        )
+        .toBe(true)
 
-    await use(browserContext)
-    await browserContext.close()
+      await use(browserContext)
+    } finally {
+      await browserContext.close()
+    }
   },
   extensionId: async ({ context }, use) => {
     let [background] = context.serviceWorkers()
-    if (!background) background = await context.waitForEvent('serviceworker')
+    if (!background) background = await context.waitForEvent('serviceworker', { timeout: 20000 })
 
     const extensionId = background.url().split('/')[2]
     await use(extensionId)

@@ -102,10 +102,14 @@ export class CollinsDict implements Adapter {
   }
 
   getWordByHref(href: string) {
-    const url = new URL(href)
-    const path = url.pathname
-    const word = path.replace('/dictionary/english/', '')
-    return word.toLowerCase()
+    try {
+      const url = new URL(href, this.host)
+      if (url.origin !== this.host || !url.pathname.startsWith('/dictionary/english/')) return ''
+      const raw = url.pathname.replace('/dictionary/english/', '').split('/')[0] ?? ''
+      return decodeURIComponent(raw).trim().toLowerCase()
+    } catch {
+      return ''
+    }
   }
 
   cspViolationHandler(e: SecurityPolicyViolationEvent, root: HTMLElement) {

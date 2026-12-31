@@ -135,15 +135,6 @@ export class GoogleDict implements Adapter {
       }
     })
 
-    doc.querySelectorAll('style').forEach($style => {
-      const textContent = $style.textContent
-      if (textContent && /\.xpdxpnd|\.lr_container/.test(textContent)) {
-        const s = document.createElement('style')
-        s.textContent = textContent
-        root.appendChild(s)
-      }
-    })
-
     const html = root.innerHTML
 
     return html

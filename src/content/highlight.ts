@@ -12,7 +12,8 @@ import {
 import { createSignal } from 'solid-js'
 import { getDocumentTitle, getFaviconUrl, settings, getSelectedDicts, getAllKnownSync } from '../lib'
 import { sendMessage } from 'webext-bridge/content-script'
-import { preloadQueue, setPreloadQueue } from '../lib/preload'
+import { preloadQueue, setPreloadQueue, resetPreloadQueue } from '../lib/preload'
+import { debounce } from '../lib/utils'
 
 export const unknownHL = new Highlight()
 export const contextHL = new Highlight()
@@ -22,9 +23,17 @@ CSS.highlights.set('wh-context', contextHL)
 let wordsKnown: WordMap = {}
 let fullDict: WordInfoMap = {}
 let dict: WordInfoMap = {}
+let originToFormsMap = new Map<string, string[]>()
 let contexts: ContextMap = {}
 let highlightContainerMap = new WeakMap<Node, Set<Range>>()
 let highlightContainerMapKeys = new Set<Node>()
+let domObserver: MutationObserver | null = null
+let bgMessageListener: ((msg: any) => void) | null = null
+let isEnabled = false
+let lifecycleGeneration = 0
+let renderGeneration = 0
+let activeInitPromise: Promise<boolean> | null = null
+let resizeListener: (() => void) | null = null
 
 export const [zenExcludeWords, setZenExcludeWords] = createSignal<string[]>([])
 export const [wordContexts, setWordContexts] = createSignal<WordContext[]>([])
@@ -119,21 +128,26 @@ export function addContext(word: string, text: string) {
   sendMessage(Messages.add_context, { word: originFormWord, context }, 'background')
 }
 
-function _addOrUpdateContext(context: WordContext, isAdd: boolean) {
+function _addOrUpdateContext(context: WordContext, isAdd: boolean, oldText?: string) {
   const word = context.word
-  const index = (contexts[word] ?? []).findIndex(c => c.text === context.text)
+  const existingList = contexts[word] ?? []
+  const index = existingList.findIndex(c => {
+    if (context.id && c.id && c.id === context.id) return true
+    if (!isAdd && oldText !== undefined && c.text === oldText) return true
+    return c.text === context.text
+  })
 
   if (isAdd) {
     if (index === -1) {
-      contexts[word] = [...(contexts[word] ?? []), context]
+      contexts[word] = [...existingList, context]
     }
-  } else {
-    if (index > -1) {
-      contexts[word].splice(index, 1, context)
-    }
+  } else if (index > -1) {
+    const updated = [...existingList]
+    updated.splice(index, 1, context)
+    contexts[word] = updated
   }
 
-  setWordContexts([...contexts[word]])
+  setWordContexts([...(contexts[word] ?? [])])
   unknownHL.forEach(range => {
     const rangeWord = getRangeWord(range)
     if (isOriginFormSame(rangeWord, word)) {
@@ -153,9 +167,12 @@ export function deleteContext(context: WordContext) {
 
 function _deleteContext(context: WordContext) {
   const word = getOriginForm(context.word)
-  const index = (contexts[word] ?? []).findIndex(c => c.text === context.text)
+  const existingList = contexts[word] ?? []
+  const index = existingList.findIndex(c => (context.id && c.id === context.id) || c.text === context.text)
   if (index > -1) {
-    contexts[word].splice(index, 1)
+    const updated = [...existingList]
+    updated.splice(index, 1)
+    contexts[word] = updated
 
     setWordContexts([...contexts[word]])
     if (contexts[word].length === 0) {
@@ -288,6 +305,30 @@ type TransObject = {
 
 let transObjects: TransObject[] = []
 const transAppearCache = new Set<string>()
+const transNodeMap = new Map<string, Set<HTMLElement>>()
+
+function trackTransNode(word: string, node: HTMLElement) {
+  let set = transNodeMap.get(word)
+  if (!set) {
+    set = new Set()
+    transNodeMap.set(word, set)
+  }
+  set.add(node)
+}
+
+function pruneDisconnectedTransNodes() {
+  for (const [word, nodes] of Array.from(transNodeMap.entries())) {
+    for (const node of Array.from(nodes)) {
+      if (!node.isConnected) {
+        nodes.delete(node)
+      }
+    }
+    if (nodes.size === 0) {
+      transNodeMap.delete(word)
+      transAppearCache.delete(word)
+    }
+  }
+}
 
 function hasAdjacentTransNode(textNode: Text, offset: number): boolean {
   return offset === textNode.data.length && textNode.nextSibling?.nodeName === 'W-MARK-T'
@@ -338,74 +379,150 @@ function clearTextNodeHighlights(textNode: Text) {
   }
 }
 
-const intersectionObserver = new IntersectionObserver(entries => {
-  entries.forEach(
-    entry => {
-      const el = entry.target as HTMLElement
+function cleanupDisconnectedHighlights() {
+  const removedWords = new Set<string>()
+  for (const node of Array.from(highlightContainerMapKeys)) {
+    const ranges = highlightContainerMap.get(node)
+    if (!node.isConnected) {
+      ranges?.forEach(r => {
+        const w = getRangeWord(r)
+        if (w) removedWords.add(w)
+        unknownHL.delete(r)
+        contextHL.delete(r)
+        r.detach()
+      })
+      highlightContainerMap.delete(node)
+      highlightContainerMapKeys.delete(node)
+      if (node instanceof Element) {
+        intersectionObserver.unobserve(node)
+      }
+      continue
+    }
 
-      if (entry.isIntersecting || entry.intersectionRatio > 0) {
-        transObjects.forEach(obj => {
-          const { range, pNode, trans, word, rawWord } = obj
-          if (obj.inserted) return
-
-          if (!range.startContainer.isConnected) {
-            range.detach()
-            obj.inserted = true
-            return
-          }
-
-          if (pNode !== el) return
-
-          if (transAppearCache.has(word)) {
-            range.detach()
-            obj.inserted = true
-            return
-          }
-
-          const target = getValidTransInsertionTarget(range, rawWord)
-          if (!target || hasAdjacentTransNode(target.textNode, target.offset)) {
-            range.detach()
-            obj.inserted = true
-            return
-          }
-
-          transAppearCache.add(word)
-          const transNode = document.createElement('w-mark-t')
-          transNode.textContent = `(${cnRegex.exec(trans)?.[0] ?? trans})`
-          transNode.dataset.trans = `(${trans})`
-          transNode.dataset.word = word
-          range.insertNode(transNode)
-          range.detach()
-          obj.inserted = true
-        })
-        transObjects = transObjects.filter(obj => !obj.inserted)
-
-        if (settings().preload) {
-          for (const node of highlightContainerMapKeys.values()) {
-            if (el == node) {
-              el._intersected = true
-              const ranges = highlightContainerMap.get(node) ?? new Set()
-              const words = new Set([...ranges].map(getRangeWord))
-              setPreloadQueue(new Set([...preloadQueue(), ...words]))
-            }
-          }
-        }
-      } else {
-        if (settings().preload) {
-          for (const node of highlightContainerMapKeys.values()) {
-            if (el == node && el._intersected) {
-              el._intersected = false
-              const ranges = highlightContainerMap.get(node) ?? new Set()
-              const words = new Set([...ranges].map(getRangeWord))
-              setPreloadQueue(preloadQueue().difference?.(words))
-            }
-          }
+    if (ranges) {
+      for (const r of Array.from(ranges)) {
+        if (!r.startContainer.isConnected || !r.endContainer.isConnected || r.collapsed) {
+          unknownHL.delete(r)
+          contextHL.delete(r)
+          ranges.delete(r)
+          r.detach()
         }
       }
+      if (ranges.size === 0) {
+        highlightContainerMap.delete(node)
+        highlightContainerMapKeys.delete(node)
+        if (node instanceof Element) {
+          intersectionObserver.unobserve(node)
+        }
+      }
+    }
+  }
+
+  if (removedWords.size > 0 && settings().preload) {
+    setPreloadQueue(preloadQueue().difference?.(removedWords) ?? new Set())
+  }
+
+  transObjects = transObjects.filter(obj => {
+    if (!obj.range.startContainer.isConnected) {
+      obj.range.detach()
+      return false
+    }
+    return true
+  })
+
+  pruneDisconnectedTransNodes()
+}
+
+function getVerticalRootMarginPx() {
+  const halfViewport = typeof window !== 'undefined' ? Math.max(100, Math.round(window.innerHeight * 0.5)) : 400
+  return `${halfViewport}px 0px ${halfViewport}px 0px`
+}
+
+function createIntersectionObserver() {
+  return new IntersectionObserver(
+    entries => {
+      if (!isEnabled) return
+      entries.forEach(entry => {
+        const el = entry.target as HTMLElement
+
+        if (entry.isIntersecting || entry.intersectionRatio > 0) {
+          transObjects.forEach(obj => {
+            const { range, pNode, trans, word, rawWord } = obj
+            if (obj.inserted) return
+
+            if (!range.startContainer.isConnected) {
+              range.detach()
+              obj.inserted = true
+              return
+            }
+
+            if (pNode !== el) return
+
+            if (transAppearCache.has(word)) {
+              range.detach()
+              obj.inserted = true
+              return
+            }
+
+            const target = getValidTransInsertionTarget(range, rawWord)
+            if (!target || hasAdjacentTransNode(target.textNode, target.offset)) {
+              range.detach()
+              obj.inserted = true
+              return
+            }
+
+            transAppearCache.add(word)
+            const transNode = document.createElement('w-mark-t')
+            transNode.textContent = `(${cnRegex.exec(trans)?.[0] ?? trans})`
+            transNode.dataset.trans = `(${trans})`
+            transNode.dataset.word = word
+            range.insertNode(transNode)
+            trackTransNode(word, transNode)
+            range.detach()
+            obj.inserted = true
+          })
+          transObjects = transObjects.filter(obj => !obj.inserted)
+
+          if (settings().preload) {
+            for (const node of highlightContainerMapKeys.values()) {
+              if (el == node) {
+                el._intersected = true
+                const ranges = highlightContainerMap.get(node) ?? new Set()
+                const words = new Set([...ranges].map(getRangeWord))
+                setPreloadQueue(new Set([...preloadQueue(), ...words]))
+              }
+            }
+          }
+        } else {
+          if (settings().preload) {
+            for (const node of highlightContainerMapKeys.values()) {
+              if (el == node && el._intersected) {
+                el._intersected = false
+                const ranges = highlightContainerMap.get(node) ?? new Set()
+                const words = new Set([...ranges].map(getRangeWord))
+                setPreloadQueue(preloadQueue().difference?.(words))
+              }
+            }
+          }
+        }
+      })
     },
-    { rootMargin: '50vh 0 50vh 0', threshold: 0 }
+    { rootMargin: getVerticalRootMarginPx(), threshold: 0 }
   )
-})
+}
+
+let intersectionObserver = createIntersectionObserver()
+
+function rebuildIntersectionObserver() {
+  if (!isEnabled) return
+  intersectionObserver.disconnect()
+  intersectionObserver = createIntersectionObserver()
+  for (const node of highlightContainerMapKeys) {
+    if (node instanceof Element && node.isConnected) {
+      intersectionObserver.observe(node)
+    }
+  }
+}
 
 function hasExistingHighlight(pNode: Element, node: CharacterData, startOffset: number, endOffset: number): boolean {
   const ranges = highlightContainerMap.get(pNode)
@@ -511,14 +628,44 @@ async function waitForDictPrepare(): Promise<WordMap> {
   })
 }
 
-async function readStorageAndHighlight() {
-  const result = await chrome.storage.local.get(['dict', StorageKey.context])
-  fullDict = result.dict || (await waitForDictPrepare())
-  dict = await getSelectedDicts(fullDict)
-  wordsKnown = await getAllKnownSync()
-  contexts = result[StorageKey.context] || {}
+function buildOriginToFormsIndex(wordDict: WordInfoMap) {
+  const index = new Map<string, string[]>()
+  for (const [w, info] of Object.entries(wordDict)) {
+    const origin = info.o
+    let list = index.get(origin)
+    if (!list) {
+      list = []
+      index.set(origin, list)
+    }
+    list.push(w)
+  }
+  return index
+}
 
+async function readStorageAndHighlight(lifeGen: number, renGen: number): Promise<boolean> {
+  const result = await chrome.storage.local.get(['dict', StorageKey.context])
+  if (lifeGen !== lifecycleGeneration || !isEnabled) return false
+
+  const nextFullDict: WordInfoMap = result.dict || (await waitForDictPrepare())
+  if (lifeGen !== lifecycleGeneration || !isEnabled) return false
+
+  const nextOriginToFormsMap = buildOriginToFormsIndex(nextFullDict)
+  const nextDict = await getSelectedDicts(nextFullDict)
+  if (lifeGen !== lifecycleGeneration || !isEnabled) return false
+
+  const nextWordsKnown = await getAllKnownSync(nextFullDict)
+  if (lifeGen !== lifecycleGeneration || !isEnabled) return false
+
+  // Commit module-level state ONLY after verifying BOTH lifecycle & render generations
+  if (renGen !== renderGeneration) return true
+
+  fullDict = nextFullDict
+  originToFormsMap = nextOriginToFormsMap
+  dict = nextDict
+  wordsKnown = nextWordsKnown
+  contexts = result[StorageKey.context] || {}
   highlight(document.body)
+  return true
 }
 
 function resetHighlight() {
@@ -530,7 +677,9 @@ function resetHighlight() {
 }
 
 function observeDomChange() {
+  domObserver?.disconnect()
   const observer = new MutationObserver(mutations => {
+    let hasRemovedNodes = false
     mutations.forEach(mutation => {
       if (mutation.type === 'characterData') {
         if (mutation.target instanceof Text && isTextNodeValid(mutation.target)) {
@@ -539,6 +688,30 @@ function observeDomChange() {
         }
       }
       if (mutation.type === 'childList') {
+        if (mutation.removedNodes.length > 0) {
+          hasRemovedNodes = true
+          let oldWhRoot: HTMLElement | undefined
+          mutation.removedNodes.forEach(node => {
+            if (node.nodeName === 'WH-ROOT') {
+              oldWhRoot = node as HTMLElement
+            }
+          })
+
+          // for some sites like calibre reader server
+          // it uses `document.body.innerHTML` when page changes between book thumb and book contents
+          // which will cause word-hunter card node removed
+          // we need to clone the removed wh-root node and append to body, to make card work again
+          if (oldWhRoot) {
+            const whRoot = oldWhRoot.cloneNode(true)
+            oldWhRoot.remove()
+            document.body.appendChild(whRoot)
+          }
+          // Prune disconnected highlights & translation cache BEFORE highlighting newly added nodes
+          // so replacing a connected paragraph's textContent re-annotates repeated words immediately.
+          cleanupDisconnectedHighlights()
+          hasRemovedNodes = false
+        }
+
         mutation.addedNodes.forEach(node => {
           if (!node.isConnected || !node.parentNode?.isConnected) {
             return false
@@ -558,37 +731,11 @@ function observeDomChange() {
             highlight(node)
           }
         })
-
-        // when remove node, remove highlight range
-        if (mutation.removedNodes.length > 0) {
-          let oldWhRoot: HTMLElement
-          mutation.removedNodes.forEach(node => {
-            if (node.nodeName === 'WH-ROOT') {
-              oldWhRoot = node as HTMLElement
-            }
-            if (highlightContainerMap.has(node)) {
-              const ranges = highlightContainerMap.get(node)!
-              ranges.forEach(r => {
-                unknownHL.delete(r)
-                contextHL.delete(r)
-              })
-              highlightContainerMap.delete(node)
-              highlightContainerMapKeys.delete(node)
-            }
-          })
-
-          // for some sites like calibre reader server
-          // it uses `document.body.innerHTML` when page changes between book thumb and book contents
-          // which will cause word-hunter card node removed
-          // we need to clone the removed wh-root node and append to body, to make card work again
-          if (oldWhRoot!) {
-            const whRoot = oldWhRoot.cloneNode(true)
-            oldWhRoot.remove()
-            document.body.appendChild(whRoot)
-          }
-        }
       }
     })
+    if (hasRemovedNodes) {
+      cleanupDisconnectedHighlights()
+    }
   })
 
   observer.observe(document.body, {
@@ -598,6 +745,7 @@ function observeDomChange() {
     characterDataOldValue: false,
     attributes: false
   })
+  domObserver = observer
 }
 
 function getHighlightCount() {
@@ -627,20 +775,44 @@ function getPageStatistics() {
 // this function expose to be called in popup page
 window.__getPageStatistics = getPageStatistics
 
+function ensureListenersAttached() {
+  if (!domObserver) {
+    observeDomChange()
+  }
+  if (!bgMessageListener) {
+    listenBackgroundMessage()
+  }
+  if (!resizeListener) {
+    resizeListener = debounce(rebuildIntersectionObserver, 250)
+    window.addEventListener('resize', resizeListener)
+  }
+}
+
 window.__updateDicts = () => {
+  if (!isEnabled) return
+  const lifeGen = lifecycleGeneration
+  const renGen = ++renderGeneration
   document.querySelectorAll('w-mark-t').forEach(node => {
     node.remove()
   })
   transObjects.forEach(obj => obj.range.detach())
   transObjects = []
   transAppearCache.clear()
+  transNodeMap.clear()
   resetHighlight()
-  readStorageAndHighlight()
+  readStorageAndHighlight(lifeGen, renGen).then(ok => {
+    if (ok && lifeGen === lifecycleGeneration && isEnabled) {
+      ensureListenersAttached()
+    }
+  })
 }
 
 function listenBackgroundMessage() {
-  chrome.runtime.onMessage.addListener(msg => {
-    const { action, word, context } = msg
+  if (bgMessageListener) {
+    chrome.runtime.onMessage.removeListener(bgMessageListener)
+  }
+  bgMessageListener = msg => {
+    const { action, word, context, oldText } = msg
     switch (action) {
       case Messages.set_known:
         _makeAsKnown(word)
@@ -655,7 +827,7 @@ function listenBackgroundMessage() {
         _addOrUpdateContext(context, true)
         break
       case Messages.edit_context:
-        _addOrUpdateContext(context, false)
+        _addOrUpdateContext(context, false, oldText)
         break
       case Messages.delete_context:
         _deleteContext(context)
@@ -663,7 +835,8 @@ function listenBackgroundMessage() {
       default:
         break
     }
-  })
+  }
+  chrome.runtime.onMessage.addListener(bgMessageListener)
 }
 
 export function isWordKnownAble(word: string) {
@@ -680,10 +853,7 @@ export function getOriginForm(word: string) {
 
 export function getWordAllTenses(word: string) {
   const originWord = getOriginForm(word)
-  const words = Object.entries(fullDict)
-    .filter(([_, info]) => info.o === originWord)
-    .map(([w, _]) => w)
-  return words
+  return [...(originToFormsMap.get(originWord) ?? [originWord])]
 }
 
 export function getWordContexts(word: string) {
@@ -691,11 +861,64 @@ export function getWordContexts(word: string) {
   return contexts[originFormWord] ?? []
 }
 
-let isInited = false
-export async function init() {
-  if (isInited) return
-  await readStorageAndHighlight()
-  observeDomChange()
-  listenBackgroundMessage()
-  isInited = true
+export function isHighlightEnabled() {
+  return isEnabled
+}
+
+export async function init(): Promise<boolean> {
+  if (isEnabled && activeInitPromise) {
+    return activeInitPromise
+  }
+  if (isEnabled) return true
+
+  isEnabled = true
+  const lifeGen = ++lifecycleGeneration
+  const renGen = ++renderGeneration
+  intersectionObserver = createIntersectionObserver()
+
+  const run = (async () => {
+    const ready = await readStorageAndHighlight(lifeGen, renGen)
+    if (!ready || lifeGen !== lifecycleGeneration || !isEnabled) {
+      return false
+    }
+    ensureListenersAttached()
+    return true
+  })()
+
+  activeInitPromise = run
+  try {
+    return await run
+  } finally {
+    if (activeInitPromise === run) {
+      activeInitPromise = null
+    }
+  }
+}
+
+export function disableHighlight() {
+  lifecycleGeneration++
+  renderGeneration++
+  activeInitPromise = null
+  if (!isEnabled) return
+  isEnabled = false
+  domObserver?.disconnect()
+  domObserver = null
+  intersectionObserver.disconnect()
+  if (resizeListener) {
+    window.removeEventListener('resize', resizeListener)
+    resizeListener = null
+  }
+  if (bgMessageListener) {
+    chrome.runtime.onMessage.removeListener(bgMessageListener)
+    bgMessageListener = null
+  }
+  document.querySelectorAll('w-mark-t').forEach(node => {
+    node.remove()
+  })
+  transObjects.forEach(obj => obj.range.detach())
+  transObjects = []
+  transAppearCache.clear()
+  transNodeMap.clear()
+  resetPreloadQueue()
+  resetHighlight()
 }

@@ -21,13 +21,19 @@ export type WordInfoMap = Record<string, WordInfo>
 export type WordMap = Record<string, LevelKey>
 
 export type WordContext = {
+  id?: string
+  aliases?: string[]
   url: string
   title: string
   text: string
   word: string
   timestamp: number
+  updatedAt?: number
   favicon?: string
 }
+
+export type WordMutationLog = Record<string, { state: 'known' | 'unknown'; timestamp: number }>
+export type ContextTombstoneMap = Record<string, number>
 
 export type ContextMap = Record<string, WordContext[]>
 
@@ -45,6 +51,7 @@ export enum StorageKey {
   // sync storage keys
   'known' = 'known',
   'settings' = 'settings',
+  'settings_v2' = 'settings_v2',
   'knwon_update_timestamp' = 'knwon_update_timestamp',
   'settings_update_timestamp' = 'settings_update_timestamp',
   'latest_sync_time' = 'latest_sync_time',
@@ -55,7 +62,15 @@ export enum StorageKey {
   'local_knowns_log' = 'local_knowns_log',
   'version' = 'version',
   'github_token' = 'github_token',
-  'github_gist_id' = 'github_gist_id'
+  'github_gist_id' = 'github_gist_id',
+  'openai_api_key' = 'openai_api_key',
+  'openai_api_proxy' = 'openai_api_proxy',
+  'openai_pending_proxy' = 'openai_pending_proxy',
+  'openai_legacy_import_state' = 'openai_legacy_import_state',
+  'gdrive_sync_enabled' = 'gdrive_sync_enabled',
+  'known_mutations' = 'known_mutations',
+  'context_tombstones' = 'context_tombstones',
+  'unindexed_known' = 'unindexed_known'
 }
 
 export enum Messages {
@@ -68,7 +83,12 @@ export enum Messages {
   'app_available' = 'app_available',
   'play_audio' = 'play_audio',
   'fetch_html' = 'fetch_html',
-  'ai_explain' = 'ai_explain'
+  'ai_explain' = 'ai_explain',
+  'set_openai_credentials' = 'set_openai_credentials',
+  'update_settings' = 'update_settings',
+  'restore_backup' = 'restore_backup',
+  'sync_drive' = 'sync_drive',
+  'sync_gist' = 'sync_gist'
 }
 
 export const invalidTags = [
@@ -83,10 +103,8 @@ export const invalidTags = [
   'TEXTAREA',
   'ABBR',
   'AREA',
-  'CODE',
   'PRE',
   'AUDIO',
-  'VIDEO',
   'CANVAS',
   'HEAD',
   'MAP',

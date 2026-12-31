@@ -1,13 +1,13 @@
 import { safeEmphasizeWordInText } from './index'
-import { DEFAULT_SETTINGS, settings } from './settings'
-
-function getHeaders() {
-  const apiKey = settings().openai.apiKey
-  return new Headers({ Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' })
-}
+import {
+  DEFAULT_OPENAI_API_PROXY,
+  DEFAULT_SETTINGS,
+  getOpenAICredentialsState,
+  isValidOpenAIApiProxy,
+  settings
+} from './settings'
 
 export async function explainWord(word: string, context: string, model: string) {
-  const headers = await getHeaders()
   const promptTemplate = settings().openai.prompt ?? DEFAULT_SETTINGS.openai.prompt
   const prompt = promptTemplate.replace('${word}', word).replace('${context}', context)
 
@@ -18,7 +18,16 @@ export async function explainWord(word: string, context: string, model: string) 
   }
 
   try {
-    const url = settings().openai.apiProxy || DEFAULT_SETTINGS.openai.apiProxy
+    // Read paired API key + explicitly approved local proxy atomically
+    const { apiKey, apiProxy } = await getOpenAICredentialsState()
+    if (!apiKey) {
+      throw new Error('Missing OpenAI API key. Please set your API key in the extension settings.')
+    }
+    const url = apiProxy || DEFAULT_OPENAI_API_PROXY
+    if (!isValidOpenAIApiProxy(url)) {
+      throw new Error('Invalid OpenAI API proxy URL. Only HTTPS or localhost endpoints are allowed.')
+    }
+    const headers = new Headers({ Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' })
     const res = await fetch(url, {
       method: 'POST',
       headers,
