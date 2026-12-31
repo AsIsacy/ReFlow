@@ -308,6 +308,7 @@ export async function restoreBackupInBackground(rawJson: string): Promise<WordMa
         StorageKey.inferred_known_mutations,
         StorageKey.pending_sync_flips,
         StorageKey.last_committed_unindexed,
+        StorageKey.last_applied_commit_tx,
         StorageKey.context_update_timestamp,
         StorageKey.openai_api_key
       ]
@@ -509,6 +510,10 @@ export async function restoreBackupInBackground(rawJson: string): Promise<WordMa
         recordProjectionWrites(phase2Commit)
         await chrome.storage.sync.set(phase2Commit)
         syncPhase2Committed = true
+        const committedTxId = phase2Commit[StorageKey.known_sync_commit]?.txId
+        if (typeof committedTxId === 'string' && committedTxId) {
+          await chrome.storage.local.set({ [StorageKey.last_applied_commit_tx]: committedTxId })
+        }
 
         setSettings(sanitizedSettings)
       } catch (err) {

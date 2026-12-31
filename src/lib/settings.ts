@@ -1,5 +1,5 @@
 import { createSignal } from 'solid-js'
-import { getSyncValue } from './storage'
+import { deterministicHash128, getSyncValue } from './storage'
 import { Messages, StorageKey, LevelKey, WordInfoMap } from '../constant'
 import { debounce } from '../lib/utils'
 import { triggerSyncJob } from './backup/sync'
@@ -151,6 +151,35 @@ function hasUnmigratedLegacyFields(raw?: Record<string, any>): boolean {
   )
 }
 
+export function computeLegacyCredentialsSnapshotHash(raw?: Record<string, any>): string {
+  if (!hasUnmigratedLegacyFields(raw)) return ''
+  const normalized = {
+    apiKey: typeof raw!.openai?.apiKey === 'string' ? raw!.openai.apiKey.trim() : '',
+    apiProxy: typeof raw!.openai?.apiProxy === 'string' ? raw!.openai.apiProxy.trim() : '',
+    githubToken: typeof raw!.githubToken === 'string' ? raw!.githubToken.trim() : '',
+    githubGistId: typeof raw!.githubGistId === 'string' ? raw!.githubGistId.trim() : ''
+  }
+  return deterministicHash128(JSON.stringify(normalized))
+}
+
+type LegacyCredentialImportState = {
+  keyClearedByUser?: boolean
+  importedKeyHashes?: string[]
+  dismissedProxies?: string[]
+}
+
+async function getLegacyImportState(): Promise<LegacyCredentialImportState> {
+  if (typeof chrome === 'undefined' || !chrome.storage?.local) return {}
+  const res = await chrome.storage.local.get(StorageKey.openai_legacy_import_state)
+  const raw = res[StorageKey.openai_legacy_import_state]
+  return raw && typeof raw === 'object' ? { ...raw } : {}
+}
+
+async function saveLegacyImportState(state: LegacyCredentialImportState): Promise<void> {
+  if (typeof chrome === 'undefined' || !chrome.storage?.local) return
+  await chrome.storage.local.set({ [StorageKey.openai_legacy_import_state]: state })
+}
+
 export type SettingsV2Envelope = {
   data: SettingType
   updatedAt: number
@@ -238,22 +267,26 @@ export async function getOpenAICredentialsState(): Promise<OpenAICredentialsStat
   const rawProxy = typeof locals[StorageKey.openai_api_proxy] === 'string' ? locals[StorageKey.openai_api_proxy] : ''
   const rawPending =
     typeof locals[StorageKey.openai_pending_proxy] === 'string' ? locals[StorageKey.openai_pending_proxy] : ''
+  const legacySyncSnapshotHash = computeLegacyCredentialsSnapshotHash(rawLegacy)
 
   return {
     apiKey: typeof locals[StorageKey.openai_api_key] === 'string' ? locals[StorageKey.openai_api_key] : '',
     apiProxy: rawProxy && isValidOpenAIApiProxy(rawProxy) ? rawProxy : DEFAULT_OPENAI_API_PROXY,
     pendingProxy: rawPending && isValidOpenAIApiProxy(rawPending) ? rawPending : '',
-    hasLegacySyncCredentials: hasUnmigratedLegacyFields(rawLegacy)
+    hasLegacySyncCredentials: Boolean(legacySyncSnapshotHash),
+    legacySyncSnapshotHash
   }
 }
 
 export function applyOpenAICredentialsUpdate(payload: OpenAICredentialsPayload): Promise<OpenAICredentialsState> {
   return runCredentialOperation(async () => {
-    if (payload.purgeLegacySyncCredentials) {
-      await purgeLegacyCredentialsLocked()
+    if (payload.purgeLegacySyncCredentials !== undefined) {
+      await purgeLegacyCredentialsLocked(payload.purgeLegacySyncCredentials)
     }
 
     const current = await getOpenAICredentialsState()
+    const importState = await getLegacyImportState()
+    let importStateChanged = false
     const toSet: Record<string, any> = {}
     const toRemove: string[] = []
 
@@ -267,8 +300,15 @@ export function applyOpenAICredentialsUpdate(payload: OpenAICredentialsPayload):
         nextKey = trimmedKey
         if (trimmedKey) {
           toSet[StorageKey.openai_api_key] = trimmedKey
+          if (importState.keyClearedByUser) {
+            importState.keyClearedByUser = false
+            importStateChanged = true
+          }
         } else {
           toRemove.push(StorageKey.openai_api_key)
+          // Remember explicit user clear so read-only auto-import never silently re-imports a legacy key
+          importState.keyClearedByUser = true
+          importStateChanged = true
         }
       }
     }
@@ -292,7 +332,14 @@ export function applyOpenAICredentialsUpdate(payload: OpenAICredentialsPayload):
     } else if (payload.dismissPendingProxy !== undefined) {
       const expected = payload.dismissPendingProxy.trim()
       if (expected && current.pendingProxy && current.pendingProxy !== expected) {
-        throw new Error('Pending proxy changed before dismissal. Please review the current proxy URL.')
+        throw new Error('Pending proxy changed before dismissal. Please review and confirm the current proxy URL.')
+      }
+      const dismissedUrl = expected || current.pendingProxy
+      if (dismissedUrl) {
+        const dismissed = new Set(importState.dismissedProxies ?? [])
+        dismissed.add(dismissedUrl)
+        importState.dismissedProxies = Array.from(dismissed)
+        importStateChanged = true
       }
       nextPending = ''
       toRemove.push(StorageKey.openai_pending_proxy)
@@ -300,6 +347,12 @@ export function applyOpenAICredentialsUpdate(payload: OpenAICredentialsPayload):
 
     if (payload.apiProxy !== undefined) {
       const trimmedProxy = payload.apiProxy.trim()
+      if (current.pendingProxy && current.pendingProxy !== trimmedProxy) {
+        const dismissed = new Set(importState.dismissedProxies ?? [])
+        dismissed.add(current.pendingProxy)
+        importState.dismissedProxies = Array.from(dismissed)
+        importStateChanged = true
+      }
       if (!trimmedProxy || trimmedProxy === DEFAULT_OPENAI_API_PROXY) {
         nextProxy = DEFAULT_OPENAI_API_PROXY
         nextPending = ''
@@ -315,6 +368,10 @@ export function applyOpenAICredentialsUpdate(payload: OpenAICredentialsPayload):
       }
     }
 
+    if (importStateChanged) {
+      toSet[StorageKey.openai_legacy_import_state] = importState
+    }
+
     if (Object.keys(toSet).length > 0) {
       await chrome.storage.local.set(toSet)
     }
@@ -322,27 +379,33 @@ export function applyOpenAICredentialsUpdate(payload: OpenAICredentialsPayload):
       await chrome.storage.local.remove(Array.from(new Set(toRemove)))
     }
 
+    const updated = await getOpenAICredentialsState()
     return {
       apiKey: nextKey,
       apiProxy: nextProxy,
       pendingProxy: nextPending,
-      hasLegacySyncCredentials: current.hasLegacySyncCredentials
+      hasLegacySyncCredentials: updated.hasLegacySyncCredentials,
+      legacySyncSnapshotHash: updated.legacySyncSnapshotHash
     }
   })
 }
 
 /**
  * Strictly READ-ONLY on legacy `chrome.storage.sync.settings`.
- * Copies any legacy credentials into local / dedicated keys without ever overwriting
- * `StorageKey.settings` so an uncoordinated legacy Chrome Sync device can never have a
- * late-arriving API key clobbered by background migration.
+ * Copies legacy credentials into local / dedicated keys on first encounter while respecting
+ * explicit local clear (`keyClearedByUser` / `importedKeyHashes`) and proxy dismissal (`dismissedProxies`)
+ * decisions so cleared keys and dismissed proxies never silently bounce back.
  */
-async function importLegacyCredentialsLocked(): Promise<{ hasLegacySyncCredentials: boolean }> {
+async function importLegacyCredentialsLocked(options?: {
+  rawSettingsOverride?: Record<string, any>
+}): Promise<{ hasLegacySyncCredentials: boolean }> {
   if (typeof chrome === 'undefined' || !chrome.storage?.sync || !chrome.storage?.local) {
     return { hasLegacySyncCredentials: false }
   }
 
-  const rawSettings = (await getSyncValue(StorageKey.settings)) as Record<string, any> | undefined
+  const rawSettings =
+    options?.rawSettingsOverride ??
+    ((await getSyncValue(StorageKey.settings)) as Record<string, any> | undefined)
   if (!hasUnmigratedLegacyFields(rawSettings)) {
     return { hasLegacySyncCredentials: false }
   }
@@ -356,19 +419,31 @@ async function importLegacyCredentialsLocked(): Promise<{ hasLegacySyncCredentia
     typeof rawSettings!.githubGistId === 'string' ? rawSettings!.githubGistId.trim() : ''
 
   const currentLocal = await getOpenAICredentialsState()
+  const importState = await getLegacyImportState()
+  const importedHashes = new Set(importState.importedKeyHashes ?? [])
+  const dismissedProxies = new Set(importState.dismissedProxies ?? [])
+  let importStateChanged = false
+
   const localToSet: Record<string, any> = {}
 
-  if (legacyApiKey && !currentLocal.apiKey) {
-    localToSet[StorageKey.openai_api_key] = legacyApiKey
+  if (legacyApiKey && !currentLocal.apiKey && !importState.keyClearedByUser) {
+    const keyHash = deterministicHash128(legacyApiKey)
+    if (!importedHashes.has(keyHash)) {
+      localToSet[StorageKey.openai_api_key] = legacyApiKey
+      importedHashes.add(keyHash)
+      importState.importedKeyHashes = Array.from(importedHashes)
+      importStateChanged = true
+    }
   }
 
-  // Park migrated custom HTTPS proxy as pending so user must explicitly approve the exact URL.
+  // Park migrated custom HTTPS proxy as pending unless the user already dismissed this exact URL.
   if (
     legacyApiProxy &&
     legacyApiProxy !== DEFAULT_OPENAI_API_PROXY &&
     isValidOpenAIApiProxy(legacyApiProxy) &&
     currentLocal.apiProxy === DEFAULT_OPENAI_API_PROXY &&
-    currentLocal.pendingProxy !== legacyApiProxy
+    currentLocal.pendingProxy !== legacyApiProxy &&
+    !dismissedProxies.has(legacyApiProxy)
   ) {
     localToSet[StorageKey.openai_pending_proxy] = legacyApiProxy
   }
@@ -381,6 +456,10 @@ async function importLegacyCredentialsLocked(): Promise<{ hasLegacySyncCredentia
         throw new Error('Failed to verify local OpenAI API key persistence')
       }
     }
+  }
+
+  if (importStateChanged) {
+    await saveLegacyImportState(importState)
   }
 
   if (legacyGithubToken && !(await getGithubToken())) {
@@ -396,18 +475,37 @@ async function importLegacyCredentialsLocked(): Promise<{ hasLegacySyncCredentia
 
 /**
  * Explicit user-initiated compatibility cleanup of deprecated legacy credential fields
- * from `chrome.storage.sync.settings` (invoked only after user confirms devices are upgraded).
- * Always imports and verifies local persistence first before removing legacy credential fields.
+ * from `chrome.storage.sync.settings`.
+ * Binds confirmation to `expectedSnapshotHash` and re-reads right before writing: if any new
+ * legacy credential arrived before or during cleanup, imports it (if eligible) and ABORTS
+ * without touching `sync.settings` so the user must review and re-confirm the updated snapshot.
  */
-async function purgeLegacyCredentialsLocked(): Promise<void> {
+async function purgeLegacyCredentialsLocked(expectedSnapshotHash?: string): Promise<void> {
   if (typeof chrome === 'undefined' || !chrome.storage?.sync || !chrome.storage?.local) return
-
-  await importLegacyCredentialsLocked()
 
   const rawSettings = (await getSyncValue(StorageKey.settings)) as Record<string, any> | undefined
   if (!hasUnmigratedLegacyFields(rawSettings)) return
 
-  const scrubbed = sanitizeSettingsForSync(rawSettings)
+  const snapshotHash = computeLegacyCredentialsSnapshotHash(rawSettings)
+  if (expectedSnapshotHash !== undefined && expectedSnapshotHash !== snapshotHash) {
+    await importLegacyCredentialsLocked({ rawSettingsOverride: rawSettings })
+    throw new Error('Legacy sync credentials changed before cleanup. Please review and confirm again.')
+  }
+
+  // Import & verify credentials from this exact snapshot before scrubbing
+  await importLegacyCredentialsLocked({ rawSettingsOverride: rawSettings })
+
+  // Re-read immediately prior to scrubbing: abort if any legacy credential field changed in the interim!
+  const latestRaw = (await getSyncValue(StorageKey.settings)) as Record<string, any> | undefined
+  if (!hasUnmigratedLegacyFields(latestRaw)) return
+
+  const latestHash = computeLegacyCredentialsSnapshotHash(latestRaw)
+  if (latestHash !== snapshotHash) {
+    await importLegacyCredentialsLocked({ rawSettingsOverride: latestRaw })
+    throw new Error('Legacy sync credentials changed during cleanup. Please review and confirm again.')
+  }
+
+  const scrubbed = sanitizeSettingsForSync(latestRaw)
   await chrome.storage.sync.set({ [StorageKey.settings]: scrubbed })
 }
 
@@ -417,9 +515,9 @@ export function migrateLegacyCredentialsFromSync(): Promise<{ hasLegacySyncCrede
   })
 }
 
-export function purgeLegacyCredentialsFromSync(): Promise<void> {
+export function purgeLegacyCredentialsFromSync(expectedSnapshotHash?: string): Promise<void> {
   return runCredentialOperation(async () => {
-    await purgeLegacyCredentialsLocked()
+    await purgeLegacyCredentialsLocked(expectedSnapshotHash)
   })
 }
 

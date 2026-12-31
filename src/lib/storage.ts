@@ -34,7 +34,8 @@ export function runStorageOperation<T>(task: () => Promise<T>): Promise<T> {
 
 const REMOVED_SENTINEL = '__REFLOW_SYNC_REMOVED__'
 const SYNC_OPS_MAX_BYTES = 6000
-const CHUNK_MAX_EXCEPTION_OPS = 100
+const BATCH_RECORD_MAX_BYTES = 4800
+const CHUNK_MAX_DISTINCT_TS_WORDS = 80
 const MAX_RECENT_COMMITTED_TX = 32
 export const SYNC_OPS_SHARD_PREFIX = '_o_'
 const MAX_SYNC_OPS_OVERFLOW_SHARDS = 3
@@ -50,6 +51,19 @@ type SyncWordOp = {
   tx?: string
   p?: 1
 }
+
+type SyncBatchRecord = {
+  b: 1
+  tx: string
+  t: number
+  k?: string
+  u?: string
+  ku?: string[]
+  uu?: string[]
+  p?: 1
+}
+
+type SyncLedgerItem = SyncBatchRecord | SyncWordOp
 
 export type SyncCommitRecord = {
   v: 2
@@ -68,7 +82,14 @@ type InferredMutationEntry = {
 }
 
 type InferredMutationMap = Record<string, InferredMutationEntry>
-type PendingSyncFlipMap = Record<string, { state: 'known' | 'unknown'; seenAt: number }>
+type PendingSyncFlipEntry = {
+  state: 'known' | 'unknown'
+  prevState: 'known' | 'unknown'
+  baseCommitTxId: string
+  baseCommitSeq: number
+  seenAt: number
+}
+type PendingSyncFlipMap = Record<string, PendingSyncFlipEntry>
 
 /**
  * Tracks sync key values just written by local projection/restore/migration operations so
@@ -108,6 +129,53 @@ export function clearExpectedProjectionSignatures() {
   expectedProjectionSignatures.clear()
 }
 
+export function encodeIndexDeltas(indices: number[]): string {
+  const sorted = Array.from(new Set(indices.filter(i => Number.isInteger(i) && i >= 0))).sort((a, b) => a - b)
+  if (sorted.length === 0) return ''
+  const parts: string[] = []
+  let cursor = 0
+  let i = 0
+  while (i < sorted.length) {
+    const start = sorted[i]
+    let len = 1
+    while (i + len < sorted.length && sorted[i + len] === start + len) {
+      len++
+    }
+    const delta = start - cursor
+    parts.push(len > 1 ? `${delta}:${len}` : `${delta}`)
+    cursor = start + len
+    i += len
+  }
+  return parts.join(',')
+}
+
+export function decodeIndexDeltas(encoded?: string): number[] {
+  if (!encoded || typeof encoded !== 'string') return []
+  const result: number[] = []
+  let cursor = 0
+  for (const token of encoded.split(',')) {
+    if (!token) continue
+    const colon = token.indexOf(':')
+    if (colon > -1) {
+      const delta = Number(token.slice(0, colon))
+      const len = Number(token.slice(colon + 1))
+      if (!Number.isInteger(delta) || delta < 0 || !Number.isInteger(len) || len <= 0) continue
+      const start = cursor + delta
+      for (let j = 0; j < len; j++) {
+        result.push(start + j)
+      }
+      cursor = start + len
+    } else {
+      const delta = Number(token)
+      if (!Number.isInteger(delta) || delta < 0) continue
+      const idx = cursor + delta
+      result.push(idx)
+      cursor = idx + 1
+    }
+  }
+  return result
+}
+
 function isValidSyncOp(op: any): op is SyncWordOp {
   return Boolean(
     op &&
@@ -117,6 +185,22 @@ function isValidSyncOp(op: any): op is SyncWordOp {
       typeof op.t === 'number' &&
       Number.isFinite(op.t)
   )
+}
+
+function isValidSyncBatchRecord(rec: any): rec is SyncBatchRecord {
+  return Boolean(
+    rec &&
+      typeof rec === 'object' &&
+      rec.b === 1 &&
+      typeof rec.tx === 'string' &&
+      rec.tx.length > 0 &&
+      typeof rec.t === 'number' &&
+      Number.isFinite(rec.t)
+  )
+}
+
+function isValidSyncLedgerItem(item: any): item is SyncLedgerItem {
+  return isValidSyncBatchRecord(item) || isValidSyncOp(item)
 }
 
 function isValidSyncCommit(raw: any): raw is SyncCommitRecord {
@@ -147,86 +231,208 @@ function generateTxId(seq: number): string {
   return `tx_${seq}_${Date.now().toString(36)}_${rand}`
 }
 
-function collectSyncOpsFromRecord(record: Record<string, any>): SyncWordOp[] {
-  const ops: SyncWordOp[] = []
+function collectSyncLedgerFromRecord(record: Record<string, any>): SyncLedgerItem[] {
+  const items: SyncLedgerItem[] = []
   for (const key of SYNC_OPS_SHARD_KEYS) {
     const arr = record[key]
     if (Array.isArray(arr)) {
-      for (const op of arr) {
-        if (isValidSyncOp(op)) ops.push(op)
+      for (const item of arr) {
+        if (isValidSyncLedgerItem(item)) items.push(item)
       }
     }
   }
-  return ops
+  return items
+}
+
+function expandSyncLedgerToWordOps(items: SyncLedgerItem[], indexedWords: string[]): SyncWordOp[] {
+  const expanded: SyncWordOp[] = []
+  for (const item of items) {
+    if (isValidSyncBatchRecord(item)) {
+      if (item.k) {
+        for (const idx of decodeIndexDeltas(item.k)) {
+          const w = indexedWords[idx]
+          if (w) expanded.push({ w, s: 'k', t: item.t, tx: item.tx, ...(item.p ? { p: 1 } : {}) })
+        }
+      }
+      if (item.u) {
+        for (const idx of decodeIndexDeltas(item.u)) {
+          const w = indexedWords[idx]
+          if (w) expanded.push({ w, s: 'u', t: item.t, tx: item.tx, ...(item.p ? { p: 1 } : {}) })
+        }
+      }
+      if (Array.isArray(item.ku)) {
+        for (const w of item.ku) {
+          if (typeof w === 'string' && w) {
+            expanded.push({ w, s: 'k', t: item.t, tx: item.tx, ...(item.p ? { p: 1 } : {}) })
+          }
+        }
+      }
+      if (Array.isArray(item.uu)) {
+        for (const w of item.uu) {
+          if (typeof w === 'string' && w) {
+            expanded.push({ w, s: 'u', t: item.t, tx: item.tx, ...(item.p ? { p: 1 } : {}) })
+          }
+        }
+      }
+    } else if (isValidSyncOp(item)) {
+      expanded.push(item)
+    }
+  }
+  return expanded
 }
 
 /**
- * Packs newly emitted per-word ops FIRST (guaranteed never to be evicted by older ops)
- * followed by prior committed ops (excluding words overwritten in this batch) across bounded 6KB shards.
+ * Encodes all words in a batch into compact RLE-delta `SyncBatchRecord` pieces (splitting pieces
+ * automatically if an enormous random scatter exceeds `BATCH_RECORD_MAX_BYTES`), so every batch
+ * (whether 1 word, 150 words, or 1,500+ words) preserves its exact verifiable word scope & timestamp
+ * across skipped intermediate commits.
  */
-function packSyncOpsIntoShards(
-  existingCommittedOps: SyncWordOp[],
-  newOps: SyncWordOp[],
-  overwrittenWords: Set<string>,
-  defaultTs: number
-): SyncWordOp[][] {
-  const dedupedNew = new Map<string, SyncWordOp>()
-  for (const op of newOps) {
-    if (!isValidSyncOp(op)) continue
-    const prev = dedupedNew.get(op.w)
-    if (!prev || op.t > prev.t || (op.t === prev.t && op.s === 'u')) {
-      dedupedNew.set(op.w, op)
+function buildBatchRecordsForEntries(
+  entries: Array<{ word: string; state: 'known' | 'unknown'; ts: number }>,
+  dict: WordInfoMap,
+  txId: string,
+  isProjection: boolean
+): SyncBatchRecord[] {
+  const byTs = new Map<
+    number,
+    { knownIdx: number[]; unknownIdx: number[]; knownUnidx: string[]; unknownUnidx: string[] }
+  >()
+  for (const { word, state, ts } of entries) {
+    let group = byTs.get(ts)
+    if (!group) {
+      group = { knownIdx: [], unknownIdx: [], knownUnidx: [], unknownUnidx: [] }
+      byTs.set(ts, group)
+    }
+    const idx = dict[word]?.i
+    if (idx !== undefined) {
+      if (state === 'known') group.knownIdx.push(idx)
+      else group.unknownIdx.push(idx)
+    } else {
+      if (state === 'known') group.knownUnidx.push(word)
+      else group.unknownUnidx.push(word)
     }
   }
 
-  const prioritizedNew = Array.from(dedupedNew.values()).sort((a, b) => {
-    const aHistorical = a.t !== defaultTs ? 0 : 1
-    const bHistorical = b.t !== defaultTs ? 0 : 1
-    if (aHistorical !== bHistorical) return aHistorical - bHistorical
-    return b.t - a.t
-  })
-
-  const remainingExisting: SyncWordOp[] = []
-  const seen = new Set<string>([...dedupedNew.keys(), ...overwrittenWords])
-  for (const op of existingCommittedOps) {
-    if (!isValidSyncOp(op) || seen.has(op.w)) continue
-    seen.add(op.w)
-    remainingExisting.push(op)
+  const records: SyncBatchRecord[] = []
+  const emitIndicesChunked = (ts: number, field: 'k' | 'u', rawIndices: number[]) => {
+    const sorted = Array.from(new Set(rawIndices)).sort((a, b) => a - b)
+    if (sorted.length === 0) return
+    const fullEncoded = encodeIndexDeltas(sorted)
+    const fullRec: SyncBatchRecord = { b: 1, tx: txId, t: ts, [field]: fullEncoded, ...(isProjection ? { p: 1 } : {}) }
+    if (utf8ByteLength(JSON.stringify(fullRec)) <= BATCH_RECORD_MAX_BYTES) {
+      records.push(fullRec)
+      return
+    }
+    // Split large scattered index lists into bounded pieces carrying the same txId & timestamp
+    let startPos = 0
+    while (startPos < sorted.length) {
+      let chunkSize = Math.min(800, sorted.length - startPos)
+      while (chunkSize > 1) {
+        const enc = encodeIndexDeltas(sorted.slice(startPos, startPos + chunkSize))
+        const rec: SyncBatchRecord = { b: 1, tx: txId, t: ts, [field]: enc, ...(isProjection ? { p: 1 } : {}) }
+        if (utf8ByteLength(JSON.stringify(rec)) <= BATCH_RECORD_MAX_BYTES) {
+          records.push(rec)
+          break
+        }
+        chunkSize = Math.max(1, Math.floor(chunkSize / 2))
+      }
+      if (chunkSize === 1) {
+        const enc = encodeIndexDeltas([sorted[startPos]])
+        records.push({ b: 1, tx: txId, t: ts, [field]: enc, ...(isProjection ? { p: 1 } : {}) })
+      }
+      startPos += chunkSize
+    }
   }
 
+  const emitUnindexedChunked = (ts: number, field: 'ku' | 'uu', rawWords: string[]) => {
+    const sorted = Array.from(new Set(rawWords)).sort()
+    if (sorted.length === 0) return
+    let current: string[] = []
+    for (const w of sorted) {
+      const candidate = [...current, w]
+      const rec: SyncBatchRecord = { b: 1, tx: txId, t: ts, [field]: candidate, ...(isProjection ? { p: 1 } : {}) }
+      if (current.length > 0 && utf8ByteLength(JSON.stringify(rec)) > BATCH_RECORD_MAX_BYTES) {
+        records.push({ b: 1, tx: txId, t: ts, [field]: current, ...(isProjection ? { p: 1 } : {}) })
+        current = [w]
+      } else {
+        current = candidate
+      }
+    }
+    if (current.length > 0) {
+      records.push({ b: 1, tx: txId, t: ts, [field]: current, ...(isProjection ? { p: 1 } : {}) })
+    }
+  }
+
+  for (const [ts, group] of byTs.entries()) {
+    // Combine into a single compact record if everything for this ts fits cleanly under limit
+    const kEnc = encodeIndexDeltas(group.knownIdx)
+    const uEnc = encodeIndexDeltas(group.unknownIdx)
+    const kuSorted = Array.from(new Set(group.knownUnidx)).sort()
+    const uuSorted = Array.from(new Set(group.unknownUnidx)).sort()
+    const combined: SyncBatchRecord = {
+      b: 1,
+      tx: txId,
+      t: ts,
+      ...(kEnc ? { k: kEnc } : {}),
+      ...(uEnc ? { u: uEnc } : {}),
+      ...(kuSorted.length > 0 ? { ku: kuSorted } : {}),
+      ...(uuSorted.length > 0 ? { uu: uuSorted } : {}),
+      ...(isProjection ? { p: 1 } : {})
+    }
+    if (utf8ByteLength(JSON.stringify(combined)) <= BATCH_RECORD_MAX_BYTES) {
+      records.push(combined)
+    } else {
+      emitIndicesChunked(ts, 'k', group.knownIdx)
+      emitIndicesChunked(ts, 'u', group.unknownIdx)
+      emitUnindexedChunked(ts, 'ku', group.knownUnidx)
+      emitUnindexedChunked(ts, 'uu', group.unknownUnidx)
+    }
+  }
+
+  return records
+}
+
+/**
+ * Packs newly emitted `SyncBatchRecord`s FIRST (guaranteed never to be evicted by older batches)
+ * followed by prior committed ledger items across bounded 6KB shards.
+ */
+function packSyncLedgerIntoShards(
+  existingCommittedItems: SyncLedgerItem[],
+  newBatchRecords: SyncBatchRecord[]
+): SyncLedgerItem[][] {
   const maxShards = SYNC_OPS_SHARD_KEYS.length
-  const shards: SyncWordOp[][] = []
-  let current: SyncWordOp[] = []
+  const shards: SyncLedgerItem[][] = []
+  let current: SyncLedgerItem[] = []
   let currentBytes = 2 // "[]"
 
-  const pushOp = (op: SyncWordOp, shardLimit: number): boolean => {
-    const opBytes = utf8ByteLength(JSON.stringify(op))
-    const entryBytes = opBytes + (current.length > 0 ? 1 : 0)
+  const pushItem = (item: SyncLedgerItem): boolean => {
+    const itemBytes = utf8ByteLength(JSON.stringify(item))
+    const entryBytes = itemBytes + (current.length > 0 ? 1 : 0)
     if (current.length > 0 && currentBytes + entryBytes > SYNC_OPS_MAX_BYTES) {
-      if (shards.length + 1 >= shardLimit) {
+      if (shards.length + 1 >= maxShards) {
         return false
       }
       shards.push(current)
-      current = [op]
-      currentBytes = 2 + opBytes
+      current = [item]
+      currentBytes = 2 + itemBytes
       return true
     }
-    if (2 + opBytes > SYNC_OPS_MAX_BYTES) {
+    if (2 + itemBytes > SYNC_OPS_MAX_BYTES) {
       return false
     }
-    current.push(op)
+    current.push(item)
     currentBytes += entryBytes
     return true
   }
 
-  for (const op of prioritizedNew) {
-    if (!pushOp(op, maxShards)) {
-      throw new Error('Per-word sync operation metadata exceeded single-batch shard capacity.')
+  for (const rec of newBatchRecords) {
+    if (!pushItem(rec)) {
+      throw new Error('Per-batch sync operation metadata exceeded single-batch shard capacity.')
     }
   }
 
-  for (const op of remainingExisting) {
-    if (!pushOp(op, maxShards)) {
+  for (const item of existingCommittedItems) {
+    if (!pushItem(item)) {
       break
     }
   }
@@ -322,7 +528,7 @@ function collectUnindexedWordsFromRecord(record: Record<string, any>): string[] 
 /**
  * Deterministic 128-bit hex hash (zero plaintext leakage, synchronous across all contexts).
  */
-function deterministicHash128(input: string): string {
+export function deterministicHash128(input: string): string {
   const seeds = [0x811c9dc5, 0x01000193, 0x9e3779b9, 0x85ebca6b]
   const primes = [0x01000193, 0x27d4eb2d, 0x165667b1, 0xc2b2ae35]
   return seeds
@@ -447,26 +653,61 @@ export async function getAllKnownSync(loadedDict?: WordInfoMap) {
     return await _getLegacyAllKnowns()
   }
 
-  const dict = loadedDict ?? ((await getLocalValue(StorageKey.dict)) as WordInfoMap | undefined)
+  const localState = await chrome.storage.local.get([
+    StorageKey.dict,
+    StorageKey.pending_sync_flips,
+    StorageKey.last_committed_unindexed
+  ])
+  const dict = loadedDict ?? (localState[StorageKey.dict] as WordInfoMap | undefined)
   const record = (await chrome.storage.sync.get([
     ...BUCKET_INDICES,
     ...UNINDEXED_SHARD_KEYS,
-    StorageKey.unindexed_known
+    StorageKey.unindexed_known,
+    StorageKey.known_sync_commit
   ])) as Record<string, any>
 
-  const words: string[] = []
+  const knownMap: WordMap = {}
   if (dict && Object.keys(dict).length > 0) {
     const indexedWords = getIndexedWords(dict)
     for (const [bucket, bitmap] of Object.entries(record)) {
       if (!bucket.startsWith(BUCKET_PREFIX) || typeof bitmap !== 'string') continue
       const bucketIndex = Number(bucket.replace(BUCKET_PREFIX, ''))
-      words.push(...indexBitmap2Words(bucketIndex, bitmap, indexedWords))
+      for (const word of indexBitmap2Words(bucketIndex, bitmap, indexedWords)) {
+        knownMap[word] = 'o'
+      }
     }
   }
 
-  words.push(...collectUnindexedWordsFromRecord(record))
+  // Use last committed unindexed snapshot whenever live unindexed shards are mid-flight (torn)
+  const liveUnindexed = collectUnindexedWordsFromRecord(record)
+  const commit = isValidSyncCommit(record[StorageKey.known_sync_commit])
+    ? record[StorageKey.known_sync_commit]
+    : undefined
+  const lastCommittedUnindexed = Array.isArray(localState[StorageKey.last_committed_unindexed])
+    ? (localState[StorageKey.last_committed_unindexed] as string[])
+    : undefined
+  const effectiveUnindexed =
+    commit && lastCommittedUnindexed && computeUnindexedHash(liveUnindexed) !== commit.unindexedHash
+      ? lastCommittedUnindexed
+      : liveUnindexed
 
-  return Object.fromEntries(words.map(word => [word, 'o'])) as WordMap
+  for (const word of effectiveUnindexed) {
+    knownMap[word] = 'o'
+  }
+
+  // Mask uncommitted Phase 1 bitmap flips back to their last committed state (`prevState`)
+  // so UI, exports, and cloud merges never observe or commit unfinished remote Phase 1 writes.
+  const pendingFlips = (localState[StorageKey.pending_sync_flips] as PendingSyncFlipMap | undefined) ?? {}
+  for (const [word, entry] of Object.entries(pendingFlips)) {
+    if (!entry || (entry.prevState !== 'known' && entry.prevState !== 'unknown')) continue
+    if (entry.prevState === 'known') {
+      knownMap[word] = 'o'
+    } else {
+      delete knownMap[word]
+    }
+  }
+
+  return knownMap
 }
 
 function valueAsArray(value: string[] | string) {
@@ -599,9 +840,9 @@ export async function planKnownWordsSyncPatch(
   const prevCommittedTxSet = new Set<string>(
     prevCommit ? [prevCommit.txId, ...(Array.isArray(prevCommit.recentTx) ? prevCommit.recentTx : [])] : []
   )
-  // Drop any stale uncommitted ops left over from a previously aborted Phase 1
-  const existingCommittedOps = collectSyncOpsFromRecord(opsRecord).filter(
-    op => !op.tx || prevCommittedTxSet.has(op.tx)
+  // Drop any stale uncommitted items left over from a previously aborted Phase 1
+  const existingCommittedItems = collectSyncLedgerFromRecord(opsRecord).filter(
+    item => !item.tx || prevCommittedTxSet.has(item.tx)
   )
 
   const nextSeq = (prevCommit?.seq ?? 0) + 1
@@ -637,27 +878,13 @@ export async function planKnownWordsSyncPatch(
         : currentTs
       : currentTs
 
-  // Emit explicit per-word ops for all words in small batches (<= 100 words, enabling offline multi-batch catch-up)
-  // AND for any word whose timestamp differs from defaultTs (or from nextGlobalTs).
-  // For large uniform batches (e.g. 1,500-word restore or set_all_known sharing defaultTs === nextGlobalTs),
-  // 0 per-word ops are needed because `commit.defaultTs` authoritatively covers every flipped word!
-  const overwrittenWords = new Set<string>(resolvedEntries.map(e => e.word))
-  const emitAllExplicit = resolvedEntries.length <= CHUNK_MAX_EXCEPTION_OPS
-  const newOps: SyncWordOp[] = []
-  for (const { word, state, ts } of resolvedEntries) {
-    if (ts === undefined || !Number.isFinite(ts)) continue
-    if (emitAllExplicit || ts !== defaultTs || ts !== nextGlobalTs) {
-      newOps.push({
-        w: word,
-        s: state === 'known' ? 'k' : 'u',
-        t: ts,
-        tx: txId,
-        ...(options.isProjection ? { p: 1 } : {})
-      })
-    }
-  }
+  // Encode EVERY word in this batch into compact RLE-delta SyncBatchRecord(s) carrying exact
+  // word scope & timestamp, so offline devices skipping intermediate commits always recover exact versions.
+  const stampedEntries = resolvedEntries
+    .filter((e): e is { word: string; state: 'known' | 'unknown'; ts: number } => typeof e.ts === 'number' && Number.isFinite(e.ts))
+  const newBatchRecords = buildBatchRecordsForEntries(stampedEntries, dict, txId, Boolean(options.isProjection))
 
-  const packedShards = packSyncOpsIntoShards(existingCommittedOps, newOps, overwrittenWords, defaultTs)
+  const packedShards = packSyncLedgerIntoShards(existingCommittedItems, newBatchRecords)
   for (let i = 0; i < SYNC_OPS_SHARD_KEYS.length; i++) {
     const key = SYNC_OPS_SHARD_KEYS[i]
     const nextShard = packedShards[i]
@@ -702,7 +929,7 @@ export async function planKnownWordsSyncPatch(
 /**
  * Surgical bit-level patcher with two-phase commit (`phase1Write` + `phase1Remove`, then
  * `phase2Commit` carrying `known_sync_commit`) and automatic chunking for arbitrarily large
- * batches with distinct per-word timestamps (e.g. 1,500+ words in a cloud merge or restore).
+ * batches with many distinct per-word timestamps (e.g. 1,500+ words in a cloud merge).
  */
 export async function patchKnownWordsInSync(
   wordChanges: Record<string, 'known' | 'unknown'>,
@@ -713,7 +940,7 @@ export async function patchKnownWordsInSync(
   const entries = Object.entries(wordChanges)
   if (entries.length === 0) return false
 
-  // Determine whether distinct timestamps require chunking so exception ops stay bounded per batch
+  // Determine whether many distinct timestamps require chunking so batch ledger records stay bounded
   const distinctTimestamps = new Set<number>()
   for (const [rawWord] of entries) {
     const origin = dict[rawWord]?.o ?? rawWord
@@ -721,14 +948,12 @@ export async function patchKnownWordsInSync(
     if (typeof ts === 'number' && Number.isFinite(ts)) distinctTimestamps.add(ts)
   }
 
-  const needsChunking =
-    entries.length > CHUNK_MAX_EXCEPTION_OPS &&
-    (distinctTimestamps.size > 1 || (distinctTimestamps.size === 1 && updateTime !== undefined && !distinctTimestamps.has(updateTime)))
+  const needsChunking = entries.length > CHUNK_MAX_DISTINCT_TS_WORDS && distinctTimestamps.size > 16
 
   const chunks: Array<Record<string, 'known' | 'unknown'>> = []
   if (needsChunking) {
-    for (let i = 0; i < entries.length; i += CHUNK_MAX_EXCEPTION_OPS) {
-      chunks.push(Object.fromEntries(entries.slice(i, i + CHUNK_MAX_EXCEPTION_OPS)))
+    for (let i = 0; i < entries.length; i += CHUNK_MAX_DISTINCT_TS_WORDS) {
+      chunks.push(Object.fromEntries(entries.slice(i, i + CHUNK_MAX_DISTINCT_TS_WORDS)))
     }
   } else {
     chunks.push(wordChanges)
@@ -752,7 +977,11 @@ export async function patchKnownWordsInSync(
       await chrome.storage.sync.remove(plan.phase1Remove)
     }
     await chrome.storage.sync.set(plan.phase2Commit)
-    await chrome.storage.local.set({ [StorageKey.last_committed_unindexed]: plan.finalUnindexedWords })
+    const commitRec = plan.phase2Commit[StorageKey.known_sync_commit] as SyncCommitRecord | undefined
+    await chrome.storage.local.set({
+      [StorageKey.last_committed_unindexed]: plan.finalUnindexedWords,
+      ...(commitRec?.txId ? { [StorageKey.last_applied_commit_tx]: commitRec.txId } : {})
+    })
   }
 
   return anyChanged
@@ -856,11 +1085,13 @@ export async function reconcileSyncKnownChanges(
     )
     if (!matched) hasRemoteCommitChange = true
   }
+  let hasRemoteGlobalTsChange = false
   if (changes[StorageKey.knwon_update_timestamp]) {
-    consumeMatchingProjectionWrite(
+    const matched = consumeMatchingProjectionWrite(
       StorageKey.knwon_update_timestamp,
       changes[StorageKey.knwon_update_timestamp].newValue
     )
+    if (!matched) hasRemoteGlobalTsChange = true
   }
 
   const bucketEntries = Object.entries(changes).filter(([key, change]) => {
@@ -876,7 +1107,8 @@ export async function reconcileSyncKnownChanges(
     bucketEntries.length === 0 &&
     unindexedEntries.length === 0 &&
     !hasRemoteSyncOpsChange &&
-    !hasRemoteCommitChange
+    !hasRemoteCommitChange &&
+    !hasRemoteGlobalTsChange
   ) {
     return null
   }
@@ -904,20 +1136,32 @@ export async function reconcileSyncKnownChanges(
       : []
   )
 
-  const allLiveOps = collectSyncOpsFromRecord(effectiveOpsRecord)
+  const dict = loadedDict ?? ((await getLocalValue(StorageKey.dict)) as WordInfoMap | undefined)
+  const indexedWords = getIndexedWords(dict)
+
+  const allLiveLedgerItems = collectSyncLedgerFromRecord(effectiveOpsRecord)
   let hasUncommittedStagedOps = false
-  const committedOpByWord = new Map<string, SyncWordOp>()
-  for (const op of allLiveOps) {
-    if (op.tx && !committedTxSet.has(op.tx)) {
+  const committedLedgerItems: SyncLedgerItem[] = []
+  for (const item of allLiveLedgerItems) {
+    if (item.tx && !committedTxSet.has(item.tx)) {
       hasUncommittedStagedOps = true
       continue
     }
-    if (!op.tx && !effectiveCommit && !Array.isArray(effectiveOpsRecord[StorageKey.known_sync_ops])) {
+    if (!item.tx && !effectiveCommit && !Array.isArray(effectiveOpsRecord[StorageKey.known_sync_ops])) {
       continue
     }
-    const prev = committedOpByWord.get(op.w)
-    if (!prev || op.t > prev.t || (op.t === prev.t && op.s === 'u')) {
-      committedOpByWord.set(op.w, op)
+    committedLedgerItems.push(item)
+  }
+
+  // Ledger items are stored newest-first; expand in reverse (oldest -> newest) so newer committed
+  // batches supersede older committed batches for the same word while preserving skipped batches' exact timestamps!
+  const committedOpByWord = new Map<string, SyncWordOp>()
+  for (let i = committedLedgerItems.length - 1; i >= 0; i--) {
+    for (const op of expandSyncLedgerToWordOps([committedLedgerItems[i]], indexedWords)) {
+      const prev = committedOpByWord.get(op.w)
+      if (!prev || op.t > prev.t || (op.t === prev.t && op.s === 'u')) {
+        committedOpByWord.set(op.w, op)
+      }
     }
   }
 
@@ -940,7 +1184,8 @@ export async function reconcileSyncKnownChanges(
     StorageKey.known_mutations,
     StorageKey.inferred_known_mutations,
     StorageKey.pending_sync_flips,
-    StorageKey.last_committed_unindexed
+    StorageKey.last_committed_unindexed,
+    StorageKey.last_applied_commit_tx
   ])
   const existing = (localRecord[StorageKey.known_mutations] as WordMutationLog | undefined) ?? {}
   const inferred: InferredMutationMap = {
@@ -952,12 +1197,17 @@ export async function reconcileSyncKnownChanges(
   let lastCommittedUnindexed: string[] | undefined = Array.isArray(localRecord[StorageKey.last_committed_unindexed])
     ? [...localRecord[StorageKey.last_committed_unindexed]]
     : undefined
+  let lastAppliedCommitTx: string =
+    typeof localRecord[StorageKey.last_applied_commit_tx] === 'string'
+      ? localRecord[StorageKey.last_applied_commit_tx]
+      : ''
 
   const updated: WordMutationLog = { ...existing }
   let mutated = false
   let inferredMutated = false
   let pendingMutated = false
   let lastCommittedUnindexedMutated = false
+  let lastAppliedCommitTxMutated = false
 
   const isInferredCurrent = (word: string): InferredMutationEntry | undefined => {
     const inf = inferred[word]
@@ -968,7 +1218,7 @@ export async function reconcileSyncKnownChanges(
     return undefined
   }
 
-  const applyExactOp = (word: string, state: 'known' | 'unknown', exactTs: number) => {
+  const applyExactOp = (word: string, state: 'known' | 'unknown', exactTs: number, sourceTxId?: string) => {
     const inf = isInferredCurrent(word)
     if (inf) {
       const baseline = inf.prev
@@ -1000,8 +1250,16 @@ export async function reconcileSyncKnownChanges(
       }
     }
     if (word in pending) {
-      delete pending[word]
-      pendingMutated = true
+      // NEVER clear a pending Phase 1 flip using an op from a commit <= baseCommitSeq!
+      const commitIsNewer = Boolean(
+        effectiveCommit &&
+          effectiveCommit.txId !== pending[word].baseCommitTxId &&
+          effectiveCommit.seq > pending[word].baseCommitSeq
+      )
+      if (!sourceTxId || commitIsNewer) {
+        delete pending[word]
+        pendingMutated = true
+      }
     }
   }
 
@@ -1032,7 +1290,7 @@ export async function reconcileSyncKnownChanges(
     const exactOp = committedOpByWord.get(word)
     const exactMatchesState = Boolean(exactOp && exactOp.s === (state === 'known' ? 'k' : 'u'))
 
-    // Case 1: Committed modern batch arrived together with (or already matches) this bitmap flip
+    // Case 1: Committed modern batch arrived together with this bitmap flip
     if (hasRemoteCommitChange && effectiveCommit && !globalAdvancedBeyondCommit) {
       const ts = exactMatchesState ? exactOp!.t : effectiveCommit.defaultTs
       applyExactOp(word, state, ts)
@@ -1053,7 +1311,13 @@ export async function reconcileSyncKnownChanges(
         // Opposite flip (e.g. failed Phase 1 rolled back) cancels pending flip cleanly
         delete pending[word]
       } else {
-        pending[word] = { state, seenAt: Date.now() }
+        pending[word] = {
+          state,
+          prevState: state === 'known' ? 'unknown' : 'known',
+          baseCommitTxId: effectiveCommit?.txId ?? '',
+          baseCommitSeq: effectiveCommit?.seq ?? 0,
+          seenAt: Date.now()
+        }
       }
       pendingMutated = true
       return
@@ -1063,28 +1327,32 @@ export async function reconcileSyncKnownChanges(
     applyInferredFlip(word, state, liveGlobalTs)
   }
 
-  if (bucketEntries.length > 0) {
-    const dict = loadedDict ?? ((await getLocalValue(StorageKey.dict)) as WordInfoMap | undefined)
-    if (dict && Object.keys(dict).length > 0) {
-      const indexedWords = getIndexedWords(dict)
-      for (const [bucket, change] of bucketEntries) {
-        const bucketIndex = Number(bucket.replace(BUCKET_PREFIX, ''))
-        const oldBits =
-          typeof change.oldValue === 'string' && change.oldValue.length === BUCKET_SIZE
-            ? change.oldValue
-            : '0'.repeat(BUCKET_SIZE)
-        const newBits =
-          typeof change.newValue === 'string' && change.newValue.length === BUCKET_SIZE
-            ? change.newValue
-            : '0'.repeat(BUCKET_SIZE)
+  if (bucketEntries.length > 0 && dict && Object.keys(dict).length > 0) {
+    for (const [bucket, change] of bucketEntries) {
+      const bucketIndex = Number(bucket.replace(BUCKET_PREFIX, ''))
+      const oldBits =
+        typeof change.oldValue === 'string' && change.oldValue.length === BUCKET_SIZE
+          ? change.oldValue
+          : '0'.repeat(BUCKET_SIZE)
+      const newBits =
+        typeof change.newValue === 'string' && change.newValue.length === BUCKET_SIZE
+          ? change.newValue
+          : '0'.repeat(BUCKET_SIZE)
 
-        for (let i = 0; i < BUCKET_SIZE; i++) {
-          if (oldBits[i] === newBits[i]) continue
-          const word = indexedWords[i + bucketIndex * BUCKET_SIZE]
-          if (!word) continue
-          applyBitmapFlip(word, newBits[i] === '1' ? 'known' : 'unknown')
-        }
+      for (let i = 0; i < BUCKET_SIZE; i++) {
+        if (oldBits[i] === newBits[i]) continue
+        const word = indexedWords[i + bucketIndex * BUCKET_SIZE]
+        if (!word) continue
+        applyBitmapFlip(word, newBits[i] === '1' ? 'known' : 'unknown')
       }
+    }
+  }
+
+  // Handle split legacy v1.2.4 notification: `_b_*` arrived in Event 1 (creating pending flips),
+  // and `knwon_update_timestamp` arrived alone in Event 2 advancing past `commit.ts`!
+  if (hasRemoteGlobalTsChange && globalAdvancedBeyondCommit) {
+    for (const [word, entry] of Object.entries({ ...pending })) {
+      applyInferredFlip(word, entry.state, liveGlobalTs)
     }
   }
 
@@ -1113,7 +1381,6 @@ export async function reconcileSyncKnownChanges(
       }
     }
 
-    // Lazily seed baseline before the first torn event modifies unindexed keys
     if (lastCommittedUnindexed === undefined && unindexedEntries.length > 0) {
       lastCommittedUnindexed = Array.from(prevFullSet).sort()
       lastCommittedUnindexedMutated = true
@@ -1145,9 +1412,13 @@ export async function reconcileSyncKnownChanges(
     }
   }
 
-  // When a Phase 2 commit arrives, resolve all pending Phase 1 flips & apply all committed ops
+  // When a GENUINELY NEW Phase 2 commit arrives, resolve pending flips belonging to older base commits
+  // and apply all committed ledger ops. Never settle pending flips against the same old baseCommitTxId!
   if (hasRemoteCommitChange && effectiveCommit) {
     for (const [word, entry] of Object.entries({ ...pending })) {
+      const isNewerCommit =
+        effectiveCommit.txId !== entry.baseCommitTxId && effectiveCommit.seq > entry.baseCommitSeq
+      if (!isNewerCommit) continue
       const exactOp = committedOpByWord.get(word)
       const ts =
         exactOp && exactOp.s === (entry.state === 'known' ? 'k' : 'u') ? exactOp.t : effectiveCommit.defaultTs
@@ -1155,22 +1426,24 @@ export async function reconcileSyncKnownChanges(
     }
     for (const op of committedOpByWord.values()) {
       const state: 'known' | 'unknown' = op.s === 'k' ? 'known' : 'unknown'
-      applyExactOp(op.w, state, op.t)
+      applyExactOp(op.w, state, op.t, op.tx)
     }
-    // Also correct any bootstrap inferred entries stamped with this commit's global ts
+    // Correct any bootstrap inferred entries stamped with this commit's global ts
     for (const [word, inf] of Object.entries({ ...inferred })) {
       if (inf.timestamp === effectiveCommit.ts && !committedOpByWord.has(word)) {
-        applyExactOp(word, inf.state, effectiveCommit.defaultTs)
+        applyExactOp(word, inf.state, effectiveCommit.defaultTs, effectiveCommit.txId)
       }
     }
+    if (lastAppliedCommitTx !== effectiveCommit.txId) {
+      lastAppliedCommitTx = effectiveCommit.txId
+      lastAppliedCommitTxMutated = true
+    }
   } else if (hasRemoteSyncOpsChange && effectiveCommit) {
-    // Only absorb ops whose txId is ALREADY committed in effectiveCommit.recentTx
     for (const op of committedOpByWord.values()) {
       const state: 'known' | 'unknown' = op.s === 'k' ? 'known' : 'unknown'
-      applyExactOp(op.w, state, op.t)
+      applyExactOp(op.w, state, op.t, op.tx)
     }
   } else if (hasRemoteSyncOpsChange && !effectiveCommit) {
-    // Legacy/v1 test compatibility when ops array arrived without txId
     for (const op of committedOpByWord.values()) {
       if (op.tx) continue
       const state: 'known' | 'unknown' = op.s === 'k' ? 'known' : 'unknown'
@@ -1178,12 +1451,19 @@ export async function reconcileSyncKnownChanges(
     }
   }
 
-  if (mutated || inferredMutated || pendingMutated || lastCommittedUnindexedMutated) {
+  if (
+    mutated ||
+    inferredMutated ||
+    pendingMutated ||
+    lastCommittedUnindexedMutated ||
+    lastAppliedCommitTxMutated
+  ) {
     const toLocalSet: Record<string, any> = {}
     if (mutated) toLocalSet[StorageKey.known_mutations] = updated
     if (inferredMutated) toLocalSet[StorageKey.inferred_known_mutations] = inferred
     if (pendingMutated) toLocalSet[StorageKey.pending_sync_flips] = pending
     if (lastCommittedUnindexedMutated) toLocalSet[StorageKey.last_committed_unindexed] = lastCommittedUnindexed
+    if (lastAppliedCommitTxMutated) toLocalSet[StorageKey.last_applied_commit_tx] = lastAppliedCommitTx
     await chrome.storage.local.set(toLocalSet)
   }
   return updated
@@ -1243,18 +1523,53 @@ export async function mergeKnowns(
   remoteMutations?: WordMutationLog
 ) {
   const dict = (await getLocalValue(StorageKey.dict)) as WordInfoMap | undefined
-  // Resolve any persisted pending Phase 1 flips if Phase 2 commit has already landed in chrome.storage.sync
-  const pendingBefore = ((await getLocalValue(StorageKey.pending_sync_flips)) as PendingSyncFlipMap | undefined) ?? {}
+  // Check if a GENUINELY NEW Phase 2 commit OR a legacy global timestamp advance arrived in sync
+  // while pending flips exist, without EVER replaying an already-applied old commit!
+  const localMeta = await chrome.storage.local.get([
+    StorageKey.pending_sync_flips,
+    StorageKey.last_applied_commit_tx
+  ])
+  const pendingBefore = (localMeta[StorageKey.pending_sync_flips] as PendingSyncFlipMap | undefined) ?? {}
+  const lastAppliedCommitTx =
+    typeof localMeta[StorageKey.last_applied_commit_tx] === 'string'
+      ? localMeta[StorageKey.last_applied_commit_tx]
+      : ''
+
   if (Object.keys(pendingBefore).length > 0) {
-    const liveCommit = await getSyncValue(StorageKey.known_sync_commit)
-    if (isValidSyncCommit(liveCommit)) {
+    const liveSyncCheck = await chrome.storage.sync.get([
+      StorageKey.known_sync_commit,
+      StorageKey.knwon_update_timestamp
+    ])
+    const liveCommit = isValidSyncCommit(liveSyncCheck[StorageKey.known_sync_commit])
+      ? liveSyncCheck[StorageKey.known_sync_commit]
+      : undefined
+    const liveGlobalTs =
+      typeof liveSyncCheck[StorageKey.knwon_update_timestamp] === 'number'
+        ? liveSyncCheck[StorageKey.knwon_update_timestamp]
+        : 0
+
+    const hasNewerUnappliedCommit = Boolean(
+      liveCommit &&
+        liveCommit.txId !== lastAppliedCommitTx &&
+        Object.values(pendingBefore).some(
+          entry => liveCommit.txId !== entry.baseCommitTxId && liveCommit.seq > entry.baseCommitSeq
+        )
+    )
+    if (hasNewerUnappliedCommit && liveCommit) {
       await reconcileSyncKnownChanges(
         { [StorageKey.known_sync_commit]: { oldValue: undefined, newValue: liveCommit } },
         dict
       )
+    } else if (liveGlobalTs > (liveCommit?.ts ?? 0)) {
+      await reconcileSyncKnownChanges(
+        { [StorageKey.knwon_update_timestamp]: { oldValue: liveCommit?.ts ?? 0, newValue: liveGlobalTs } },
+        dict,
+        liveGlobalTs
+      )
     }
   }
 
+  // `getAllKnownSync` returns the committed snapshot (reverts uncommitted Phase 1 flips to `prevState`)
   const KnownSynced = await getAllKnownSync(dict)
   const syncUpdateTime = (await getSyncValue(StorageKey.knwon_update_timestamp)) ?? 0
   const localMutations = ((await getLocalValue(StorageKey.known_mutations)) as WordMutationLog | undefined) ?? {}
@@ -1273,10 +1588,10 @@ export async function mergeKnowns(
     dict
   )
 
-  // Preserve any words still mid-flight in `pending_sync_flips` so cloud merge cannot overwrite
-  // an unsettled cross-device change before its Phase 2 commit lands.
+  // Keep any word still mid-flight in `pending_sync_flips` at its LAST COMMITTED state (`prevState`)
+  // and skip writing its sync bit until Phase 2 either commits or rolls back.
   for (const [pendingWord, pendingEntry] of Object.entries(remainingPending)) {
-    if (pendingEntry.state === 'known') {
+    if (pendingEntry.prevState === 'known') {
       mergedOriginKnowns[pendingWord] = 'o'
     } else {
       delete mergedOriginKnowns[pendingWord]
@@ -1302,8 +1617,6 @@ export async function mergeKnowns(
   }
 
   if (diffWords.length > 0) {
-    // Pass exact per-word mutation timestamps so receiving Chrome devices never infer versions
-    // from the shared global timestamp.
     const wordTimestamps: Record<string, number> = {}
     let maxDiffMutationTs = 0
     for (const w of diffWords) {

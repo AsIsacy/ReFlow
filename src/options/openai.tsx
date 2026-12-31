@@ -15,6 +15,7 @@ export const OpenAISetting = () => {
   const [savedApiProxy, setSavedApiProxy] = createSignal(DEFAULT_OPENAI_API_PROXY)
   const [pendingProxy, setPendingProxy] = createSignal('')
   const [hasLegacySyncCredentials, setHasLegacySyncCredentials] = createSignal(false)
+  const [legacySyncSnapshotHash, setLegacySyncSnapshotHash] = createSignal('')
   const [proxyError, setProxyError] = createSignal('')
 
   onMount(() => {
@@ -24,11 +25,15 @@ export const OpenAISetting = () => {
       setSavedApiProxy(state.apiProxy)
       setPendingProxy(state.pendingProxy)
       setHasLegacySyncCredentials(state.hasLegacySyncCredentials)
+      setLegacySyncSnapshotHash(state.legacySyncSnapshotHash)
     })
 
     const onStorageChange = (changes: { [key: string]: chrome.storage.StorageChange }, namespace: string) => {
       if (namespace === 'sync' && changes[StorageKey.settings]) {
-        getOpenAICredentialsState().then(state => setHasLegacySyncCredentials(state.hasLegacySyncCredentials))
+        getOpenAICredentialsState().then(state => {
+          setHasLegacySyncCredentials(state.hasLegacySyncCredentials)
+          setLegacySyncSnapshotHash(state.legacySyncSnapshotHash)
+        })
         return
       }
       if (namespace !== 'local') return
@@ -95,14 +100,17 @@ export const OpenAISetting = () => {
   }
 
   const onPurgeLegacySyncCredentials = async () => {
+    const expectedHash = legacySyncSnapshotHash()
+    if (!expectedHash) return
     const res = await sendMessage(
       Messages.set_openai_credentials,
-      { purgeLegacySyncCredentials: true },
+      { purgeLegacySyncCredentials: expectedHash },
       'background'
     )
     setApiKey(res.state.apiKey)
     setPendingProxy(res.state.pendingProxy)
     setHasLegacySyncCredentials(res.state.hasLegacySyncCredentials)
+    setLegacySyncSnapshotHash(res.state.legacySyncSnapshotHash)
     setProxyError(res.ok ? '' : res.error)
   }
 
