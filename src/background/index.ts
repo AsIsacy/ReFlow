@@ -12,10 +12,12 @@ import {
   reconcileSyncKnownChanges,
   sanitizeTombstones,
   BUCKET_PREFIX,
-  UNINDEXED_SHARD_PREFIX
+  UNINDEXED_SHARD_PREFIX,
+  SYNC_OPS_SHARD_PREFIX
 } from '../lib/storage'
 import {
   settings,
+  LEGACY_MIGRATION_RETRY_ALARM,
   migrateLegacyCredentialsFromSync,
   applyOpenAICredentialsUpdate,
   applySettingsPatchInBackground,
@@ -492,8 +494,14 @@ chrome.storage.onChanged.addListener(async (changes, namespace) => {
     namespace === 'sync' &&
     (changes[StorageKey.knwon_update_timestamp] ||
       changes[StorageKey.known_sync_ops] ||
+      changes[StorageKey.known_sync_meta] ||
       changes[StorageKey.unindexed_known] ||
-      Object.keys(changes).some(k => k.startsWith(BUCKET_PREFIX) || k.startsWith(UNINDEXED_SHARD_PREFIX)))
+      Object.keys(changes).some(
+        k =>
+          k.startsWith(BUCKET_PREFIX) ||
+          k.startsWith(UNINDEXED_SHARD_PREFIX) ||
+          k.startsWith(SYNC_OPS_SHARD_PREFIX)
+      ))
   ) {
     await runStorageOperation(async () => {
       dict = dict ?? (await getLocalValue(StorageKey.dict))
@@ -501,6 +509,13 @@ chrome.storage.onChanged.addListener(async (changes, namespace) => {
       knowns = await getAllKnownSync(dict)
       updateBadge(knowns)
     })
+  }
+  if (namespace === 'sync' && changes[StorageKey.settings_v2]) {
+    const { oldValue, newValue } = changes[StorageKey.settings_v2]
+    if (oldValue?.showBadgeCount !== newValue?.showBadgeCount) {
+      knowns = knowns ?? (await getAllKnownSync())
+      updateBadge(knowns)
+    }
   }
   if (namespace === 'sync' && changes[StorageKey.settings]) {
     const { oldValue, newValue } = changes[StorageKey.settings]
@@ -515,11 +530,25 @@ chrome.storage.onChanged.addListener(async (changes, namespace) => {
       })
     }
     if (oldValue?.showBadgeCount !== newValue?.showBadgeCount) {
-      knowns = knowns ?? (await getAllKnownSync())
-      updateBadge(knowns)
+      chrome.storage.sync.get(StorageKey.settings_v2).then(async res => {
+        if (!res[StorageKey.settings_v2]) {
+          knowns = knowns ?? (await getAllKnownSync())
+          updateBadge(knowns)
+        }
+      })
     }
   }
 })
+
+if (chrome.alarms?.onAlarm) {
+  chrome.alarms.onAlarm.addListener(({ name }) => {
+    if (name === LEGACY_MIGRATION_RETRY_ALARM) {
+      migrateLegacyCredentialsFromSync().catch(e => {
+        console.error('[settings] retry legacy credential migration failed:', e)
+      })
+    }
+  })
+}
 
 // Run serialized credential migration once when the service worker wakes
 migrateLegacyCredentialsFromSync().catch(e => {

@@ -93,11 +93,22 @@ export const WhCard = customElement('wh-card', () => {
   }
 
   const onStorageChanged = (changes: { [key: string]: chrome.storage.StorageChange }, namespace: string) => {
-    if (namespace === 'sync' && changes[StorageKey.settings]) {
+    if (namespace !== 'sync') return
+    if (changes[StorageKey.settings_v2]) {
+      const oldBlacklist = changes[StorageKey.settings_v2].oldValue?.blacklist ?? []
+      const newBlacklist = changes[StorageKey.settings_v2].newValue?.blacklist ?? []
+      if (JSON.stringify(oldBlacklist) !== JSON.stringify(newBlacklist)) {
+        syncSiteEnabledState(Array.isArray(newBlacklist) ? newBlacklist : [])
+      }
+    } else if (changes[StorageKey.settings]) {
       const oldBlacklist = changes[StorageKey.settings].oldValue?.blacklist ?? []
       const newBlacklist = changes[StorageKey.settings].newValue?.blacklist ?? []
       if (JSON.stringify(oldBlacklist) !== JSON.stringify(newBlacklist)) {
-        syncSiteEnabledState(Array.isArray(newBlacklist) ? newBlacklist : [])
+        chrome.storage.sync.get(StorageKey.settings_v2).then(res => {
+          if (!res[StorageKey.settings_v2]) {
+            syncSiteEnabledState(Array.isArray(newBlacklist) ? newBlacklist : [])
+          }
+        })
       }
     }
   }

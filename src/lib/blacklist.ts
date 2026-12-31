@@ -1,11 +1,11 @@
 import { Messages, StorageKey } from '../constant'
 import { getSyncValue, getLocalValue } from './storage'
-import { DEFAULT_SETTINGS } from './settings'
+import { readSyncedSettings } from './settings'
 import { isMatchURLPattern } from './utils'
 import { sendMessage } from 'webext-bridge/content-script'
 
 export const readBlacklist = async () => {
-  const settings = (await getSyncValue(StorageKey.settings)) ?? DEFAULT_SETTINGS
+  const settings = await readSyncedSettings()
   const blacklist = settings.blacklist ?? []
   return Array.isArray(blacklist) ? blacklist : []
 }
@@ -26,10 +26,20 @@ document.addEventListener('visibilitychange', () => {
 })
 
 chrome.storage.onChanged.addListener((changes: { [key: string]: chrome.storage.StorageChange }, namespace: string) => {
-  if (namespace === 'sync' && changes[StorageKey.settings]) {
-    const { oldValue, newValue } = changes[StorageKey.settings]
+  if (namespace !== 'sync') return
+  if (changes[StorageKey.settings_v2]) {
+    const { oldValue, newValue } = changes[StorageKey.settings_v2]
     if (JSON.stringify(oldValue?.blacklist) !== JSON.stringify(newValue?.blacklist)) {
       updateAppIcon()
+    }
+  } else if (changes[StorageKey.settings]) {
+    const { oldValue, newValue } = changes[StorageKey.settings]
+    if (JSON.stringify(oldValue?.blacklist) !== JSON.stringify(newValue?.blacklist)) {
+      getSyncValue(StorageKey.settings_v2).then(v2 => {
+        if (!v2) {
+          updateAppIcon()
+        }
+      })
     }
   }
 })

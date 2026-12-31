@@ -51,6 +51,7 @@ export enum StorageKey {
   // sync storage keys
   'known' = 'known',
   'settings' = 'settings',
+  'settings_v2' = 'settings_v2',
   'knwon_update_timestamp' = 'knwon_update_timestamp',
   'settings_update_timestamp' = 'settings_update_timestamp',
   'latest_sync_time' = 'latest_sync_time',
@@ -67,7 +68,9 @@ export enum StorageKey {
   'openai_pending_proxy' = 'openai_pending_proxy',
   'gdrive_sync_enabled' = 'gdrive_sync_enabled',
   'known_mutations' = 'known_mutations',
+  'inferred_known_mutations' = 'inferred_known_mutations',
   'known_sync_ops' = 'known_sync_ops',
+  'known_sync_meta' = 'known_sync_meta',
   'context_tombstones' = 'context_tombstones',
   'unindexed_known' = 'unindexed_known'
 }
